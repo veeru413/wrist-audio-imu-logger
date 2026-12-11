@@ -1,0 +1,14 @@
+# build output / caches
+.pio/
+managed_components/
+build.log
+*.pyc
+__pycache__/
+
+# editor
+.vscode/*
+!.vscode/extensions.json
+
+# local only: test recordings (contain voice) and the original firmware backup of watch 1
+test_pull/
+backup_watch1/

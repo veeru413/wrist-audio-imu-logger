@@ -1,0 +1,151 @@
+// AudioIMU_Logger -- main: init, control loop, events and commands.
+//
+// Tasks:  imu (core 0, prio 20)  audio (core 0, prio 19)  writer (core 1, prio 6)
+//         control loop = this task (core 1)  LVGL (core 1, prio 3)  console (core 1, prio 2)
+#include <stdio.h>
+#include <string.h>
+#include "app.h"
+#include "nvs_flash.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "driver/gpio.h"
+#include "freertos/task.h"
+
+static const char *TAG = "MAIN";
+app_t g;
+
+#define PIN_BOOT_BTN 0
+
+const char *stop_reason_str(stop_reason_t r)
+{
+    switch (r) {
+    case STOP_BUTTON: return "user";
+    case STOP_CONSOLE: return "console";
+    case STOP_LOW_BATTERY: return "low_battery";
+    case STOP_STORAGE_FULL: return "storage_full";
+    default: return "storage_error";
+    }
+}
+
+void app_event(ev_type_t type, const char *detail)
+{
+    if (!g.recording && type != EV_STOP) return;
+    event_t e = {.t_us = esp_timer_get_time() - g.start_us, .audio_sample = g.audio_samples, .type = type};
+    if (detail) strlcpy(e.detail, detail, sizeof(e.detail));
+    for (char *c = e.detail; *c; c++) if (*c == ',' || *c == '\n' || *c == '\r') *c = ';';
+    if (xQueueSend(g.ev_q, &e, 0) != pdTRUE) g.ev_dropped++;
+}
+
+void app_command(cmd_t c) { xQueueSend(g.cmd_q, &c, 0); }
+
+static bool alloc_buffers(void)
+{
+    StaticRingbuffer_t *as = heap_caps_malloc(sizeof(StaticRingbuffer_t), MALLOC_CAP_INTERNAL);
+    uint8_t *ab = heap_caps_malloc(AUDIO_RB_BYTES, MALLOC_CAP_SPIRAM);
+    StaticRingbuffer_t *is = heap_caps_malloc(sizeof(StaticRingbuffer_t), MALLOC_CAP_INTERNAL);
+    uint8_t *ib = heap_caps_malloc(IMU_RB_BYTES, MALLOC_CAP_SPIRAM);
+    if (!as || !ab || !is || !ib) return false;
+    g.audio_rb = xRingbufferCreateStatic(AUDIO_RB_BYTES, RINGBUF_TYPE_BYTEBUF, ab, as);
+    g.imu_rb = xRingbufferCreateStatic(IMU_RB_BYTES, RINGBUF_TYPE_NOSPLIT, ib, is);
+    g.ev_q = xQueueCreate(64, sizeof(event_t));
+    g.cmd_q = xQueueCreate(8, sizeof(cmd_t));
+    return g.audio_rb && g.imu_rb && g.ev_q && g.cmd_q;
+}
+
+static void handle_command(cmd_t c)
+{
+    esp_err_t e;
+    switch (c) {
+    case CMD_START:
+        if (g.recording) break;
+        if (g_set.side == '?') {
+            snprintf(g.last_saved, sizeof(g.last_saved), "Set LEFT/RIGHT in SETTINGS first");
+            break;
+        }
+        e = storage_session_start();
+        if (e != ESP_OK) {
+            snprintf(g.last_saved, sizeof(g.last_saved), "START FAILED: %s",
+                     e == ESP_ERR_NO_MEM ? "storage full" : "storage error");
+            ESP_LOGE(TAG, "start failed: %s", esp_err_to_name(e));
+        }
+        break;
+    case CMD_STOP:
+        storage_session_stop(STOP_BUTTON);
+        break;
+    case CMD_NEW_PARTICIPANT:
+        if (g.recording) break;
+        if (g_set.participant < 999) g_set.participant++;
+        settings_save();
+        g.last_saved[0] = 0;
+        ESP_LOGI(TAG, "new participant P%03d", g_set.participant);
+        break;
+    default:
+        break;
+    }
+}
+
+void app_main(void)
+{
+    esp_err_t r = nvs_flash_init();
+    if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    settings_load();
+    if (!alloc_buffers()) {
+        ESP_LOGE(TAG, "PSRAM buffer allocation failed");
+        return;
+    }
+    board_init();
+    ui_init();
+    if (imu_init() != ESP_OK) ESP_LOGE(TAG, "IMU init failed");
+    if (audio_init(g_set.gain_db) != ESP_OK) ESP_LOGE(TAG, "audio init failed");
+    if (storage_init() != ESP_OK) ESP_LOGE(TAG, "no storage");
+    imu_start_task();
+    audio_start_task();
+    console_start();
+
+    gpio_config_t io = {.pin_bit_mask = 1ULL << PIN_BOOT_BTN, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+    gpio_config(&io);
+
+    ESP_LOGI(TAG, "%s %s ready. side=%c P%03d storage=%s", FW_NAME, FW_VERSION, g_set.side, g_set.participant,
+             storage_root() ? (storage_is_sd() ? "SD" : "INTERNAL TEST") : "NONE");
+
+    int64_t last_ui = 0, last_check = 0, last_print = 0;
+    bool btn_prev = true;
+    for (;;) {
+        cmd_t c;
+        if (xQueueReceive(g.cmd_q, &c, pdMS_TO_TICKS(50)) == pdTRUE) handle_command(c);
+
+        bool btn = gpio_get_level(PIN_BOOT_BTN);
+        if (!btn && btn_prev && g.recording) {
+            app_event(EV_MARK, "boot button");
+            ui_flash_mark();
+        }
+        btn_prev = btn;
+
+        int64_t now = esp_timer_get_time();
+        if (g.recording && now - last_check > 5000000) {
+            last_check = now;
+            batt_t b;
+            uint32_t fr = 0;
+            storage_free_mb(&fr, NULL);
+            if (g.storage_error) storage_session_stop(STOP_STORAGE_ERROR);
+            else if (fr < (storage_is_sd() ? MIN_FREE_MB_STOP : 2)) storage_session_stop(STOP_STORAGE_FULL);
+            else if (board_battery(&b) == ESP_OK && b.percent >= 0 && !b.usb && b.mv > 0 && b.mv < LOW_BATT_STOP_MV)
+                storage_session_stop(STOP_LOW_BATTERY);
+        }
+        if (now - last_ui > 250000) {
+            last_ui = now;
+            ui_update();
+        }
+        if (g.recording && !g_console_quiet && now - last_print > 10000000) {
+            last_print = now;
+            printf("REC %s t=%.0fs imu_rows=%lu imu_hz=%.2f fails=%lu late=%lu audio=%.1fs zero=%llu clip=%lu\n",
+                   g.session_name, (now - g.start_us) / 1e6, (unsigned long)g.imu_rows, g.imu_hz,
+                   (unsigned long)g.imu_fail, (unsigned long)g.imu_late, g.audio_samples / (double)AUDIO_HZ,
+                   (unsigned long long)g.audio_dropped, (unsigned long)g.audio_clip_chunks);
+        }
+    }
+}

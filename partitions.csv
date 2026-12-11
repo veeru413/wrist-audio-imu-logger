@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,   Size,      Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x400000,
+# Internal FAT used only when no SD card is inserted ("TEST MODE", ~27 MB = ~10 min).
+storage,  data, fat,     0x410000, 0x1BF0000,
