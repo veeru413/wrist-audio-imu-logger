@@ -16,7 +16,7 @@
 #include "esp_err.h"
 
 #define FW_NAME     "AudioIMU_Logger"
-#define FW_VERSION  "1.0.0"
+#define FW_VERSION  "1.1.0"
 
 // ---- stream parameters -------------------------------------------------------------
 #define IMU_HZ              100
@@ -99,6 +99,7 @@ typedef struct {
     char  side;         // 'L', 'R' or '?' (not set)
     int   participant;  // 1..999
     float gain_db;
+    bool  always_on;    // screen: true = never dim, false = auto-dim when untouched
 } settings_t;
 extern settings_t g_set;
 void settings_load(void);
@@ -122,9 +123,22 @@ void      audio_start_task(void);
 esp_err_t audio_set_gain(float gain_db);
 
 // ---- storage -----------------------------------------------------------------------
-esp_err_t   storage_init(void);           // SD if present, else internal test storage
+typedef enum {
+    SD_STATE_CHECKING = 0,   // boot, not tried yet
+    SD_STATE_OK,             // card mounted at /sdcard
+    SD_STATE_NONE,           // no card answered (not inserted / not seated)
+    SD_STATE_UNREADABLE,     // card answered but has no FAT32/exFAT file system
+    SD_STATE_DEV,            // developer internal-flash storage (USB console "devstore")
+} sd_state_t;
+
+esp_err_t   storage_init(void);           // mounts the SD card; retries in the background
+sd_state_t  storage_state(void);
+const char *storage_fs_type(void);        // "FAT32", "exFAT", ...
+void        storage_sd_lost(void);        // unmount after a failure; background task remounts
+esp_err_t   storage_use_internal(void);   // dev only
+esp_err_t   storage_dev_format_exfat(void); // dev only (tests the exFAT code path)
 bool        storage_is_sd(void);
-const char *storage_root(void);           // "/sdcard" or "/data"
+const char *storage_root(void);           // "/sdcard", "/data" (dev) or NULL = nothing usable"
 bool        storage_free_mb(uint32_t *free_mb, uint32_t *total_mb);
 void        storage_refresh_free(void);
 int         storage_next_session(int participant);

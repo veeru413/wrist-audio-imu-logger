@@ -2,7 +2,8 @@
 //
 // IDLE     : participant number, wrist, next session, START, NEW PARTICIPANT, SETTINGS
 // RECORDING: REC timer, live IMU rate, mic level, counters, HOLD-2-s-TO-STOP
-// Screen dims after 15 s while recording (saves battery); any touch wakes it.
+// Screen: AUTO-DIM (default) lowers brightness to 35 % after 60 s untouched while recording and
+// after 5 min on the home screen; any touch restores it. ALWAYS ON (SETTINGS) never dims.
 #include <stdio.h>
 #include <string.h>
 #include "app.h"
@@ -29,11 +30,11 @@ static const char *TAG = "UI";
 
 static lv_obj_t *p_idle, *p_rec, *p_set, *p_confirm, *p_alert;
 // idle
-static lv_obj_t *l_status, *l_warn, *l_pid, *o_side, *l_side, *l_next, *l_saved;
+static lv_obj_t *l_status, *l_warn, *l_pid, *o_side, *l_side, *l_next, *l_saved, *b_start;
 // rec
 static lv_obj_t *o_dot, *l_rec, *l_id, *l_imu, *bar_mic, *l_audio, *l_store, *l_mark, *b_stop, *l_stop;
 // settings
-static lv_obj_t *b_left, *b_right, *l_set_pid, *l_set_gain, *l_info;
+static lv_obj_t *b_left, *b_right, *l_set_pid, *l_set_gain, *l_info, *l_set_screen;
 // confirm / alert
 static lv_obj_t *l_confirm, *l_alert;
 
@@ -147,10 +148,17 @@ static void refresh_settings_view(void)
     lv_label_set_text(l_set_pid, b);
     snprintf(b, sizeof(b), "%.0f dB", g_set.gain_db);
     lv_label_set_text(l_set_gain, b);
-    char mac[16], t[32], info[128];
+    lv_label_set_text(l_set_screen, g_set.always_on ? "SCREEN\nALWAYS ON" : "SCREEN\nAUTO-DIM");
+    char mac[16], t[32], info[160], card[48];
+    uint32_t fr = 0, tot = 0;
+    storage_free_mb(&fr, &tot);
+    if (storage_state() == SD_STATE_OK)
+        snprintf(card, sizeof(card), "SD %s %.1f GB, %.1f GB free", storage_fs_type(), tot / 1024.0, fr / 1024.0);
+    else
+        snprintf(card, sizeof(card), "%s", storage_state() == SD_STATE_DEV ? "DEV internal storage" : "no usable SD card");
     board_mac_str(mac, sizeof(mac));
     board_time_str(t, sizeof(t), "%Y-%m-%d %H:%M");
-    snprintf(info, sizeof(info), "fw %s  |  id %s\nclock %s", FW_VERSION, mac + 6, t);
+    snprintf(info, sizeof(info), "fw %s  |  id %s\nclock %s\n%s", FW_VERSION, mac + 6, t, card);
     lv_label_set_text(l_info, info);
 }
 
@@ -161,6 +169,27 @@ static void on_start(lv_event_t *e)
     if (g_set.side == '?') {
         alert("Set the wrist first:\nSETTINGS -> LEFT or RIGHT");
         return;
+    }
+    uint32_t fr = 0;
+    switch (storage_state()) {
+    case SD_STATE_CHECKING:
+        alert("Checking the SD card...\n\nTry again in\na few seconds.");
+        return;
+    case SD_STATE_NONE:
+        alert("NO SD CARD\n\nInsert a microSD card.\nIt is detected\nautomatically.");
+        return;
+    case SD_STATE_UNREADABLE:
+        alert("SD CARD NOT READABLE\n\nOn a laptop, copy its\nfiles off, then format\nit as FAT32 or exFAT.");
+        return;
+    case SD_STATE_OK:
+        storage_free_mb(&fr, NULL);
+        if (fr < MIN_FREE_MB_START) {
+            alert("SD CARD IS FULL\n\nCopy BIWATCH to a\nlaptop, then delete\nold files from the card.");
+            return;
+        }
+        break;
+    default:
+        break;
     }
     app_command(CMD_START);
 }
@@ -204,6 +233,7 @@ static void on_set(lv_event_t *e)
     case 4: if (g_set.participant < 999) g_set.participant++; break;
     case 5: if (g_set.gain_db > 0) { g_set.gain_db -= 3; audio_set_gain(g_set.gain_db); } break;
     case 6: if (g_set.gain_db < 36) { g_set.gain_db += 3; audio_set_gain(g_set.gain_db); } break;
+    case 7: g_set.always_on = !g_set.always_on; break;
     case 9: show(p_set, false); break;
     }
     settings_save();
@@ -240,7 +270,7 @@ static void build_idle(lv_obj_t *scr)
 {
     p_idle = panel(scr);
     l_status = label(p_idle, &lv_font_montserrat_20, C_DIM, 22, "");
-    l_warn = label(p_idle, &lv_font_montserrat_20, C_AMBER, 52, "NO SD CARD - TEST MODE");
+    l_warn = label(p_idle, &lv_font_montserrat_20, C_AMBER, 52, "Checking SD card...");
     label(p_idle, &lv_font_montserrat_14, C_DIM, 92, "PARTICIPANT");
     l_pid = label(p_idle, &lv_font_montserrat_48, C_TEXT, 110, "P001");
     o_side = lv_obj_create(p_idle);
@@ -254,7 +284,8 @@ static void build_idle(lv_obj_t *scr)
     lv_obj_set_style_text_color(l_side, lv_color_hex(0xFFFFFF), 0);
     lv_obj_center(l_side);
     l_next = label(p_idle, &lv_font_montserrat_20, C_DIM, 240, "");
-    button(p_idle, "START", &lv_font_montserrat_40, 340, 92, C_GREEN, LV_ALIGN_TOP_MID, 0, 276, on_start, NULL, NULL);
+    b_start = button(p_idle, "START", &lv_font_montserrat_40, 340, 92, C_GREEN, LV_ALIGN_TOP_MID, 0, 276, on_start,
+                     NULL, NULL);
     button(p_idle, "NEW\nPARTICIPANT", &lv_font_montserrat_20, 168, 72, C_PANEL, LV_ALIGN_TOP_MID, -88, 384, on_new,
            NULL, NULL);
     button(p_idle, "SETTINGS", &lv_font_montserrat_20, 168, 72, C_PANEL, LV_ALIGN_TOP_MID, 88, 384, on_settings, NULL,
@@ -310,8 +341,10 @@ static void build_settings(lv_obj_t *scr)
     button(p_set, "-", &lv_font_montserrat_40, 80, 56, C_PANEL, LV_ALIGN_TOP_MID, -130, 304, on_set, (void *)5, NULL);
     l_set_gain = label(p_set, &lv_font_montserrat_28, C_TEXT, 316, "30 dB");
     button(p_set, "+", &lv_font_montserrat_40, 80, 56, C_PANEL, LV_ALIGN_TOP_MID, 130, 304, on_set, (void *)6, NULL);
-    l_info = label(p_set, &lv_font_montserrat_14, C_DIM, 372, "");
-    button(p_set, "DONE", &lv_font_montserrat_28, 240, 64, C_GREEN, LV_ALIGN_TOP_MID, 0, 420, on_set, (void *)9, NULL);
+    l_info = label(p_set, &lv_font_montserrat_14, C_DIM, 366, "");
+    button(p_set, "", &lv_font_montserrat_20, 168, 66, C_PANEL, LV_ALIGN_TOP_MID, -88, 424, on_set, (void *)7,
+           &l_set_screen);
+    button(p_set, "DONE", &lv_font_montserrat_28, 168, 66, C_GREEN, LV_ALIGN_TOP_MID, 88, 424, on_set, (void *)9, NULL);
 }
 
 static void build_dialogs(lv_obj_t *scr)
@@ -358,9 +391,12 @@ static void fmt_space(char *b, size_t n)
 {
     uint32_t fr = 0, tot = 0;
     storage_free_mb(&fr, &tot);
-    if (!storage_root()) snprintf(b, n, "NO STORAGE");
-    else if (storage_is_sd()) snprintf(b, n, "SD %.1f GB free", fr / 1024.0);
-    else snprintf(b, n, "TEST %lu MB free", (unsigned long)fr);
+    switch (storage_state()) {
+    case SD_STATE_OK:  snprintf(b, n, "SD %.1f/%.1f GB free", fr / 1024.0, tot / 1024.0); break;
+    case SD_STATE_DEV: snprintf(b, n, "DEV %lu MB free", (unsigned long)fr); break;
+    case SD_STATE_CHECKING: snprintf(b, n, "SD ..."); break;
+    default: snprintf(b, n, "NO SD"); break;
+    }
 }
 
 void ui_update(void)
@@ -390,8 +426,27 @@ void ui_update(void)
     if (!rec) {
         snprintf(b, sizeof(b), "%s   %s", bt, sp);
         lv_label_set_text(l_status, b);
-        show(l_warn, !storage_is_sd());
-        lv_label_set_text(l_warn, storage_root() ? "NO SD CARD - TEST MODE" : "STORAGE ERROR");
+        uint32_t fr = 0;
+        storage_free_mb(&fr, NULL);
+        sd_state_t st = storage_state();
+        const char *warn = NULL;
+        uint32_t wcol = C_RED;
+        bool can_start = false;
+        if (st == SD_STATE_CHECKING) { warn = "Checking SD card..."; wcol = C_DIM; }
+        else if (st == SD_STATE_NONE) warn = "NO SD CARD - insert a card";
+        else if (st == SD_STATE_UNREADABLE) warn = "SD CARD NOT READABLE";
+        else if (st == SD_STATE_DEV) { warn = "DEV STORAGE - not for data"; wcol = C_AMBER; can_start = true; }
+        else if (fr < MIN_FREE_MB_START) warn = "SD CARD FULL - copy data off";
+        else {
+            can_start = true;
+            if (fr < 2048) { warn = "SD card almost full"; wcol = C_AMBER; }
+        }
+        show(l_warn, warn != NULL);
+        if (warn) {
+            lv_label_set_text(l_warn, warn);
+            lv_obj_set_style_text_color(l_warn, lv_color_hex(wcol), 0);
+        }
+        lv_obj_set_style_bg_color(b_start, lv_color_hex(can_start ? C_GREEN : C_PANEL), 0);
         snprintf(b, sizeof(b), "P%03d", g_set.participant);
         lv_label_set_text(l_pid, b);
         lv_obj_set_style_bg_color(o_side, lv_color_hex(g_set.side == 'L' ? C_LEFT : g_set.side == 'R' ? C_RIGHT : C_UNSET), 0);
@@ -403,7 +458,8 @@ void ui_update(void)
             scanned_pid = g_set.participant;
             last_scan = now;
         }
-        snprintf(b, sizeof(b), "Next recording: session S%02d", next_s);
+        if (storage_root()) snprintf(b, sizeof(b), "Next recording: session S%02d", next_s);
+        else snprintf(b, sizeof(b), "Recording needs an SD card");
         lv_label_set_text(l_next, b);
         if (g.last_saved[0]) lv_label_set_text(l_saved, g.last_saved);
         else {
@@ -438,9 +494,10 @@ void ui_update(void)
     }
     if (!rec) s_stop_fired = false;
 
-    // brightness: dim when untouched (30 s recording, 120 s idle); any touch restores it
+    // brightness: AUTO-DIM lowers it when untouched (60 s recording, 5 min idle); ALWAYS ON never dims
     uint32_t inactive = lv_display_get_inactive_time(NULL);
-    int want = rec ? (inactive > 30000 ? 12 : 70) : (inactive > 120000 ? 20 : 80);
+    int want = rec ? 70 : 80;
+    if (!g_set.always_on && inactive > (rec ? 60000u : 300000u)) want = 35;
     if (want != s_brightness) {
         bsp_display_brightness_set(want);
         s_brightness = want;

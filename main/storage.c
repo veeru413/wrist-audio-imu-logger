@@ -1,6 +1,8 @@
-// Storage: SD card (SPI) or, if no card is present, internal flash "TEST MODE".
+// Storage: microSD card only (FAT32 or exFAT, any size). Without a readable card the watch
+// refuses to record and says why on screen; a card inserted later is picked up automatically.
+// (Internal flash can still be mounted for bench tests through the USB console "devstore".)
 //
-// Layout (same on both):
+// Layout:
 //   <root>/BIWATCH/P003/P003_S02_L/P003_S02_L_imu.csv
 //                                 /P003_S02_L_audio.wav
 //                                 /P003_S02_L_events.csv
@@ -17,6 +19,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "ff.h"
+#include "diskio_sdmmc.h"
+#include "diskio_wl.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
@@ -37,7 +42,10 @@ static const char *TAG = "STORAGE";
 #define AUDIO_IO_BYTES   (32 * 1024)
 
 static bool s_sd;
-static const char *s_root = NULL;
+static const char *volatile s_root = NULL;
+static volatile sd_state_t s_state = SD_STATE_CHECKING;
+static char s_fs_type[8] = "-";
+static uint32_t s_mount_khz;
 static sdmmc_card_t *s_card;
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
 static volatile uint32_t s_free_mb, s_total_mb;
@@ -80,7 +88,10 @@ bool storage_free_mb(uint32_t *free_mb, uint32_t *total_mb)
 bool storage_is_sd(void) { return s_sd; }
 const char *storage_root(void) { return s_root; }
 
-static esp_err_t mount_sd(void)
+sd_state_t storage_state(void) { return s_state; }
+const char *storage_fs_type(void) { return s_fs_type; }
+
+static esp_err_t mount_sd_at(int khz)
 {
     spi_bus_config_t bus = {.mosi_io_num = PIN_SD_MOSI, .miso_io_num = PIN_SD_MISO, .sclk_io_num = PIN_SD_SCK,
                             .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = 32 * 1024};
@@ -88,50 +99,160 @@ static esp_err_t mount_sd(void)
     if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return e;
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI3_HOST;
-    host.max_freq_khz = 20000;
+    host.max_freq_khz = khz;
     sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot.gpio_cs = PIN_SD_CS;
     slot.host_id = SPI3_HOST;
+    // never format: a card that does not mount must not be wiped
     esp_vfs_fat_sdmmc_mount_config_t mc = {.format_if_mount_failed = false, .max_files = 8,
                                            .allocation_unit_size = 32 * 1024};
     e = esp_vfs_fat_sdspi_mount("/sdcard", &host, &slot, &mc, &s_card);
-    if (e != ESP_OK) {
-        spi_bus_free(SPI3_HOST);
-        return e;
-    }
-    sdmmc_card_print_info(stdout, s_card);
-    return ESP_OK;
+    if (e != ESP_OK) spi_bus_free(SPI3_HOST);
+    return e;
 }
 
-static esp_err_t mount_internal(void)
+// Try the card at 20, 10 and 4 MHz (recording needs only ~45 kB/s). ESP_FAIL from the mount means
+// the card answered but has no FAT32/exFAT file system; a slower clock will not help then.
+static esp_err_t mount_sd(bool quiet)
 {
-    esp_vfs_fat_mount_config_t mc = {.format_if_mount_failed = true, .max_files = 8,
-                                     .allocation_unit_size = CONFIG_WL_SECTOR_SIZE};
-    return esp_vfs_fat_spiflash_mount_rw_wl("/data", "storage", &mc, &s_wl);
+    static const int khz[] = {20000, 10000, 4000};
+    static const char *tags[] = {"vfs_fat_sdmmc", "sdmmc_common", "sdmmc_sd", "sdmmc_init", "sdspi_host", "gpio"};
+    esp_log_level_t lv[6];
+    for (int i = 0; i < 6; i++) {
+        lv[i] = esp_log_level_get(tags[i]);
+        if (quiet) esp_log_level_set(tags[i], ESP_LOG_NONE);   // background retry: keep the console clean
+    }
+    esp_err_t e = ESP_FAIL;
+    static unsigned rot;   // background retries: one attempt each, rotating 20 -> 10 -> 4 MHz
+    for (int i = 0; i < 3; i++) {
+        int k = quiet ? (int)(rot++ % 3) : i;
+        e = mount_sd_at(khz[k]);
+        if (e == ESP_OK) { s_mount_khz = khz[k]; break; }
+        if (e == ESP_FAIL || quiet) break;
+    }
+    if (quiet)
+        for (int i = 0; i < 6; i++) esp_log_level_set(tags[i], lv[i]);
+    return e;
+}
+
+static void detect_fs_type(void)
+{
+    FATFS *fs = NULL;
+    DWORD fre = 0;
+    char drv[3] = {(char)('0' + ff_diskio_get_pdrv_card(s_card)), ':', 0};
+    strcpy(s_fs_type, "?");
+    if (f_getfree(drv, &fre, &fs) == FR_OK && fs) {
+        const char *t = fs->fs_type == FS_EXFAT ? "exFAT" : fs->fs_type == FS_FAT32 ? "FAT32"
+                      : fs->fs_type == FS_FAT16 ? "FAT16" : "FAT12";
+        strcpy(s_fs_type, t);
+    }
+}
+
+static void on_mounted(const char *root, bool sd, sd_state_t st)
+{
+    char p[64];
+    snprintf(p, sizeof(p), "%s/BIWATCH", root);
+    mkdir(p, 0775);
+    s_sd = sd;
+    s_root = root;
+    refresh_free();
+    s_state = st;
+    char spd[24] = "";
+    if (sd) snprintf(spd, sizeof(spd), ", SPI %lu kHz", (unsigned long)s_mount_khz);
+    ESP_LOGI(TAG, "%s mounted at %s (%s%s): %lu MB free of %lu MB", sd ? "SD card" : "Internal DEV storage", root,
+             s_fs_type, spd, (unsigned long)s_free_mb, (unsigned long)s_total_mb);
+}
+
+static bool try_sd(bool quiet)
+{
+    esp_err_t e = mount_sd(quiet);
+    if (e == ESP_OK) {
+        if (!quiet) sdmmc_card_print_info(stdout, s_card);
+        detect_fs_type();
+        on_mounted("/sdcard", true, SD_STATE_OK);
+        return true;
+    }
+    s_state = (e == ESP_FAIL) ? SD_STATE_UNREADABLE : SD_STATE_NONE;
+    return false;
+}
+
+// Card was removed or failed: forget it; the background task mounts it again when it is back.
+void storage_sd_lost(void)
+{
+    if (!s_sd || !s_root || g.recording) return;
+    s_root = NULL;
+    esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
+    spi_bus_free(SPI3_HOST);
+    s_card = NULL;
+    s_sd = false;
+    s_free_mb = s_total_mb = 0;
+    s_state = SD_STATE_NONE;
+    ESP_LOGW(TAG, "SD card lost -> unmounted, waiting for a card");
+}
+
+static void sd_watch_task(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (!s_root && !g.recording) {
+            int64_t t0 = esp_timer_get_time();
+            bool ok = try_sd(true);
+            ESP_LOGD(TAG, "SD retry %s (%lld ms)", ok ? "OK" : "no card", (esp_timer_get_time() - t0) / 1000);
+        }
+    }
 }
 
 esp_err_t storage_init(void)
 {
     s_writer_done = xSemaphoreCreateBinary();
-    if (mount_sd() == ESP_OK) {
-        s_sd = true;
-        s_root = "/sdcard";
-    } else {
-        ESP_LOGW(TAG, "No SD card -> TEST MODE on internal flash (/data)");
-        esp_err_t e = mount_internal();
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "internal storage mount failed: %s", esp_err_to_name(e));
-            return e;
-        }
-        s_sd = false;
-        s_root = "/data";
+    int64_t t0 = esp_timer_get_time();
+    if (!try_sd(false)) {
+        vTaskDelay(pdMS_TO_TICKS(300));   // some cards need a moment after power-up
+        try_sd(false);
     }
-    char p[64];
-    snprintf(p, sizeof(p), "%s/BIWATCH", s_root);
-    mkdir(p, 0775);
-    refresh_free();
-    ESP_LOGI(TAG, "%s mounted at %s: %lu MB free of %lu MB", s_sd ? "SD card" : "Internal TEST storage", s_root,
-             (unsigned long)s_free_mb, (unsigned long)s_total_mb);
+    if (!s_root)
+        ESP_LOGW(TAG, "%s (%lld ms) - recording disabled until a card is inserted",
+                 s_state == SD_STATE_UNREADABLE ? "SD card found but it has no FAT32/exFAT file system" : "No SD card",
+                 (esp_timer_get_time() - t0) / 1000);
+    xTaskCreatePinnedToCore(sd_watch_task, "sdwatch", 4096, NULL, 1, NULL, 1);
+    return s_root ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+// Developer use only (USB console "devstore"): record to the 27 MB internal flash partition.
+esp_err_t storage_use_internal(void)
+{
+    if (s_root || g.recording) return ESP_ERR_INVALID_STATE;
+    esp_vfs_fat_mount_config_t mc = {.format_if_mount_failed = true, .max_files = 8,
+                                     .allocation_unit_size = CONFIG_WL_SECTOR_SIZE};
+    esp_err_t e = esp_vfs_fat_spiflash_mount_rw_wl("/data", "storage", &mc, &s_wl);
+    if (e != ESP_OK) return e;
+    FATFS *fs = NULL;
+    DWORD fre = 0;
+    char drv[3] = {(char)('0' + ff_diskio_get_pdrv_wl(s_wl)), ':', 0};
+    if (f_getfree(drv, &fre, &fs) == FR_OK && fs) strcpy(s_fs_type, fs->fs_type == FS_EXFAT ? "exFAT" : "FAT");
+    on_mounted("/data", false, SD_STATE_DEV);
+    return ESP_OK;
+}
+
+// Developer test of the exFAT code path: re-format the internal DEV storage as exFAT.
+esp_err_t storage_dev_format_exfat(void)
+{
+    if (s_state != SD_STATE_DEV || g.recording) return ESP_ERR_INVALID_STATE;
+    char drv[3] = {(char)('0' + ff_diskio_get_pdrv_wl(s_wl)), ':', 0};
+    FATFS *fs = NULL;
+    DWORD fre = 0;
+    if (f_getfree(drv, &fre, &fs) != FR_OK || !fs) return ESP_FAIL;
+    const size_t wsz = 4096 * 4;
+    void *work = malloc(wsz);
+    if (!work) return ESP_ERR_NO_MEM;
+    MKFS_PARM opt = {.fmt = FM_EXFAT, .n_fat = 1, .align = 0, .n_root = 0, .au_size = 0};
+    FRESULT r = f_mkfs(drv, &opt, work, wsz);
+    free(work);
+    if (r != FR_OK) { ESP_LOGE(TAG, "f_mkfs exFAT failed (%d)", r); return ESP_FAIL; }
+    f_mount(NULL, drv, 0);
+    if (f_mount(fs, drv, 1) != FR_OK) return ESP_FAIL;
+    strcpy(s_fs_type, fs->fs_type == FS_EXFAT ? "exFAT" : "FAT");
+    on_mounted("/data", false, SD_STATE_DEV);
     return ESP_OK;
 }
 
@@ -203,7 +324,7 @@ static void write_meta(bool complete, const char *stop_reason)
             "{\n"
             "  \"firmware\": \"%s %s\",\n  \"build\": \"%s %s\",\n  \"device_mac\": \"%s\",\n"
             "  \"session\": \"%s\",\n  \"participant\": \"P%03d\",\n  \"session_no\": %d,\n  \"wrist\": \"%s\",\n"
-            "  \"storage\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
+            "  \"storage\": \"%s\",\n  \"filesystem\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
             "  \"rtc_valid\": %s,\n  \"start_rtc\": \"%s\",\n  \"stop_rtc\": \"%s\",\n"
             "  \"clock\": \"t_us = microseconds since start on this watch's clock (imu.csv, events.csv)\",\n"
             "  \"imu\": {\"sensor\": \"QMI8658\", \"file\": \"%s_imu.csv\", \"grid_hz\": %d, \"sensor_odr_hz\": %.1f,\n"
@@ -218,7 +339,7 @@ static void write_meta(bool complete, const char *stop_reason)
             "  \"battery_end\": {\"percent\": %d, \"mv\": %d}\n"
             "}\n",
             FW_NAME, FW_VERSION, __DATE__, __TIME__, mac, g.session_name, g_set.participant, s_session_no,
-            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_test", complete ? "true" : "false",
+            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_dev", s_fs_type, complete ? "true" : "false",
             stop_reason, board_rtc_valid() ? "true" : "false", s_start_rtc, complete ? stop_rtc : "",
             g.session_name, IMU_HZ, IMU_ODR_HZ, IMU_ACC_RANGE_G, IMU_GYR_RANGE_DPS,
             (unsigned long)st_imu_rows_written, (unsigned long)(st_imu_rows_written ? st_last_n + 1 : 0),
@@ -331,8 +452,11 @@ static void drain_rings(void)
 esp_err_t storage_session_start(void)
 {
     if (g.recording || s_writer) return ESP_ERR_INVALID_STATE;
-    refresh_free();
-    if (s_free_mb < (s_sd ? MIN_FREE_MB_START : 10)) return ESP_ERR_NO_MEM;
+    if (!g_bench) {
+        if (!s_root) return ESP_ERR_NOT_FOUND;
+        refresh_free();
+        if (s_free_mb < (s_sd ? MIN_FREE_MB_START : 10)) return ESP_ERR_NO_MEM;
+    }
 
     char pdir[64];
     if (g_bench) {
@@ -352,6 +476,7 @@ esp_err_t storage_session_start(void)
         if (mkdir(g.session_dir, 0775) == 0) break;
         if (errno != EEXIST) {
             ESP_LOGE(TAG, "mkdir %s failed (errno %d)", g.session_dir, errno);
+            storage_sd_lost();
             return ESP_FAIL;
         }
     }
@@ -369,6 +494,7 @@ files_open:
         if (f_wav) fclose(f_wav);
         if (f_ev) fclose(f_ev);
         f_imu = f_wav = f_ev = NULL;
+        if (!g_bench) storage_sd_lost();
         return ESP_FAIL;
     }
     setvbuf(f_wav, NULL, _IOFBF, 8192);
@@ -410,7 +536,8 @@ void storage_session_stop(stop_reason_t why)
     xSemaphoreTake(s_writer_done, pdMS_TO_TICKS(15000));
     s_writer = NULL;
     if (!g_bench) write_meta(true, stop_reason_str(why));
-    refresh_free();
+    if (g.storage_error) storage_sd_lost();   // card pulled or failing: remount when it is back
+    else refresh_free();
     double dur = st_last_imu_t / 1e6;
     snprintf(g.last_saved, sizeof(g.last_saved), "Saved %s  %d:%02d  %s", g.session_name, (int)dur / 60,
              (int)dur % 60, (g.audio_dropped || g.imu_fail) ? "(with gaps)" : "OK");

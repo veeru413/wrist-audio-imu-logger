@@ -9,11 +9,13 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include "freertos/task.h"
 
 static const char *TAG = "MAIN";
 app_t g;
+extern bool g_bench;   // storage.c: console "bench" records to /dev/null
 
 #define PIN_BOOT_BTN 0
 
@@ -66,7 +68,7 @@ static void handle_command(cmd_t c)
         e = storage_session_start();
         if (e != ESP_OK) {
             snprintf(g.last_saved, sizeof(g.last_saved), "START FAILED: %s",
-                     e == ESP_ERR_NO_MEM ? "storage full" : "storage error");
+                     e == ESP_ERR_NO_MEM ? "SD card full" : e == ESP_ERR_NOT_FOUND ? "no SD card" : "SD card error");
             ESP_LOGE(TAG, "start failed: %s", esp_err_to_name(e));
         }
         break;
@@ -101,7 +103,16 @@ void app_main(void)
     ui_init();
     if (imu_init() != ESP_OK) ESP_LOGE(TAG, "IMU init failed");
     if (audio_init(g_set.gain_db) != ESP_OK) ESP_LOGE(TAG, "audio init failed");
-    if (storage_init() != ESP_OK) ESP_LOGE(TAG, "no storage");
+    if (storage_init() != ESP_OK) ESP_LOGW(TAG, "no SD card yet");
+
+    // If the last restart was not a normal power-on/reset, say so on screen (helps remote debugging).
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char *rrs = rr == ESP_RST_PANIC ? "crash" : rr == ESP_RST_BROWNOUT ? "low voltage (brownout)"
+                    : (rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) ? "watchdog" : NULL;
+    if (rrs) {
+        snprintf(g.last_saved, sizeof(g.last_saved), "Restarted after %s - note it", rrs);
+        ESP_LOGE(TAG, "last reset reason: %s (%d)", rrs, rr);
+    }
     imu_start_task();
     audio_start_task();
     console_start();
@@ -110,7 +121,7 @@ void app_main(void)
     gpio_config(&io);
 
     ESP_LOGI(TAG, "%s %s ready. side=%c P%03d storage=%s", FW_NAME, FW_VERSION, g_set.side, g_set.participant,
-             storage_root() ? (storage_is_sd() ? "SD" : "INTERNAL TEST") : "NONE");
+             storage_root() ? (storage_is_sd() ? "SD" : "INTERNAL DEV") : "NONE");
 
     int64_t last_ui = 0, last_check = 0, last_print = 0;
     bool btn_prev = true;
@@ -132,7 +143,7 @@ void app_main(void)
             uint32_t fr = 0;
             storage_free_mb(&fr, NULL);
             if (g.storage_error) storage_session_stop(STOP_STORAGE_ERROR);
-            else if (fr < (storage_is_sd() ? MIN_FREE_MB_STOP : 2)) storage_session_stop(STOP_STORAGE_FULL);
+            else if (!g_bench && fr < (storage_is_sd() ? MIN_FREE_MB_STOP : 2)) storage_session_stop(STOP_STORAGE_FULL);
             else if (board_battery(&b) == ESP_OK && b.percent >= 0 && !b.usb && b.mv > 0 && b.mv < LOW_BATT_STOP_MV)
                 storage_session_stop(STOP_LOW_BATTERY);
         }

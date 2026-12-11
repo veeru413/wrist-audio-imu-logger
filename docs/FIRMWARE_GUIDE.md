@@ -1,6 +1,6 @@
 # AudioIMU_Logger: How the Watch Software Works
 
-Firmware **1.0.0** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
+Firmware **1.1.0** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
 Part A is for the person **using** the watch. Part B is for whoever **maintains** the code.
 
 - The step-by-step data-collection procedure for experimenters is shared separately with the team.
@@ -26,13 +26,13 @@ Each watch records **on its own**, with no phone and no Bluetooth. Audio and IMU
 ### Home screen (not recording)
 
 ```
- Bat 87%   SD 28.9 GB free          <- battery + storage
- NO SD CARD - TEST MODE             <- only shown when no card is found (orange)
+ Bat 87%   SD 28.9/29.7 GB free     <- battery + SD free / total
+ NO SD CARD - insert a card         <- warning line, only when something is wrong (see A4)
           PARTICIPANT
              P004                   <- current participant number
         [ LEFT WRIST ]              <- blue = left, orange = right, red = not set
    Next recording: session S02      <- the session number the next START will use
-        [    START    ]             <- green
+        [    START    ]             <- green; grey when it can't record
  [NEW PARTICIPANT] [ SETTINGS ]
  Saved P004_S01_L 23:45 OK          <- result of the last recording (or firmware/id)
 ```
@@ -57,7 +57,8 @@ Each watch records **on its own**, with no phone and no Bluetooth. Audio and IMU
 | **LEFT / RIGHT** | Sets which wrist this watch is worn on. The side goes into every file name (`_L` / `_R`). START refuses to begin until a side is set. |
 | **Participant – / +** | Corrects the participant number (1–999). Use it if the two watches don't match. |
 | **Mic gain – / +** | Microphone gain in 3 dB steps (0–36 dB). The default is 30 dB. Lower it if the level bar turns red on normal speech. |
-| Info line | Firmware version, watch id (last 6 MAC digits), watch clock |
+| Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space |
+| **SCREEN AUTO-DIM / ALWAYS ON** | Tap to switch. AUTO-DIM (default) lowers brightness to 35 % when untouched; ALWAYS ON never dims. |
 | **DONE** | Back to home |
 
 Settings are kept in the watch's NVS memory, so they survive power-off and reflashing the same firmware.
@@ -72,18 +73,29 @@ Settings are kept in the watch's NVS memory, so they survive power-off and refla
 | **BOOT** side button, short press while recording | Writes a `mark` event (time stamp) and flashes MARK on screen |
 | **Power** side button, short press | Switches the watch on if it is off. Does nothing while it runs. |
 | **Power** button held for **10 s** | Hard power-off. Avoid this during a recording; you lose the last ~5 s. |
-| No touch for 30 s while recording | Screen dims to 12%. Recording continues; a tap brings it back. |
-| No touch for 2 min on the home screen | Screen dims to 20% |
+| No touch for 60 s while recording (AUTO-DIM) | Screen dims to 35 %. Recording continues; a tap brings it back. |
+| No touch for 5 min on the home screen (AUTO-DIM) | Screen dims to 35 % |
+| SETTINGS → SCREEN **ALWAYS ON** | The screen never dims (uses a little more battery) |
 
 To tell the side buttons apart: during a recording, a short press that makes **MARK** flash is BOOT.
 
 ## A4. Automatic behaviour
 
-- **SD card or TEST mode.** At power-on the watch looks for a microSD card. Without one, it uses about 27 MB of internal memory, shows **"NO SD CARD - TEST MODE"**, and the files can only be read over USB (§A7). Never collect real data in TEST mode. The card is only detected at power-on, so after inserting one, switch the watch off and on.
+- **SD card required.** The card must be FAT32 or exFAT; any size works. The warning line on the home screen says what is wrong, and START stays grey (tapping it explains):
+
+  | Warning line | Meaning / what to do |
+  |---|---|
+  | *Checking SD card...* | First seconds after switch-on |
+  | **NO SD CARD - insert a card** | No card answered. Insert or reseat it; it is detected within about 3 s, no restart needed. |
+  | **SD CARD NOT READABLE** | The card answered but isn't FAT32/exFAT (e.g. NTFS or damaged). Copy its files off on a laptop and format it as FAT32 or exFAT. |
+  | **SD CARD FULL - copy data off** | Less than 100 MB free: START is blocked |
+  | *SD card almost full* (amber) | Less than 2 GB free (about 9 h of recording left) |
+  | *DEV STORAGE - not for data* (amber) | A developer mounted internal flash over USB (`devstore`); a reboot clears it |
+  | *Restarted after crash / watchdog / low voltage* (bottom line) | The watch restarted by itself. Note the time on the session sheet and tell the developer. |
 - **Automatic stop**, with files saved properly, when:
   - the battery falls below 3.4 V and the watch is not on USB power (`stop_reason: low_battery`),
-  - free space falls below 20 MB on SD, or 2 MB in TEST mode (`storage_full`),
-  - a card write fails, e.g. the card was removed (`storage_error`).
+  - free space falls below 20 MB (`storage_full`),
+  - a card write fails, e.g. the card was removed (`storage_error`). The watch then forgets the card and mounts it again once it works.
 - **Crash safety.** Every 5 s the files are flushed to the card and the WAV header is updated. If power is lost, everything up to the last few seconds is kept and opens normally. `meta.json` then says `"complete": false`.
 - **No overwriting.** If a session folder already exists, the next free `S##` number is used.
 
@@ -148,7 +160,7 @@ python tools/labels_whisper.py merged/P004_S01/P004_S01_audio_L.wav --out merged
 
 Run these in the `imu_dl` conda environment. Step 3 writes a draft; read `labels.csv` and the transcript before using the labels.
 
-## A7. USB console (testing and TEST-mode downloads)
+## A7. USB console (settings, status, developer tests)
 
 Plug the watch into the laptop; it appears as a COM port (e.g. COM7). Use the tools, which open the port **without resetting the watch**:
 
@@ -157,7 +169,7 @@ python tools/watch_cli.py COM7 status            # one-line status of everything
 python tools/watch_cli.py COM7 time-sync         # set the watch clock from the laptop
 python tools/watch_cli.py COM7 cmd "side R"      # any console command
 python tools/watch_cli.py COM7 ls                # list files
-python tools/watch_cli.py COM7 pull OUT_DIR      # download all sessions (CRC-checked)
+python tools/watch_cli.py COM7 pull OUT_DIR      # download sessions from the dev storage (CRC-checked); SD data: use a card reader
 ```
 
 | Command | What it does |
@@ -172,8 +184,10 @@ python tools/watch_cli.py COM7 pull OUT_DIR      # download all sessions (CRC-ch
 | `time YYYY-MM-DD HH:MM:SS` | Sets the watch clock (the time only goes into `meta.json`) |
 | `ls [path]` | Lists files with sizes |
 | `get <path> [offset]` | Sends a file as base64 lines with byte offsets and a CRC (used by `pull`) |
-| `rm <path>` | Deletes a file. **TEST storage only**; it refuses on the SD card. |
-| `wipe_test` | Erases the internal TEST storage |
+| `devstore` | *Developer:* mount the 27 MB internal flash at `/data` as storage until the next reboot (bench tests without a card) |
+| `devexfat` | *Developer:* re-format that dev storage as exFAT, to test the exFAT code path |
+| `rm <path>` | *Developer:* delete a file. **Dev storage only**; it refuses on the SD card. |
+| `wipe_test` | *Developer:* erase the dev storage |
 | `bench` | Toggle: the next START records to nowhere (`/dev/null`) and prints a timing `SUMMARY`. For testing only. |
 | `reboot` | Restart (not while recording) |
 
@@ -193,7 +207,7 @@ While recording, the watch prints a `REC …` line every 10 s, and a `SUMMARY �
 | `settings.c` | Wrist side, participant and gain saved in NVS |
 | `imu.c` | QMI8658 set-up and the 100 Hz sampling task |
 | `audio.c` | I2S + ES7210 set-up and the audio task (zero-fill, anchors, level meter) |
-| `storage.c` | SD / internal storage, session folders, the writer task, WAV header, `meta.json` |
+| `storage.c` | SD card mount and background retry, session folders, the writer task, WAV header, `meta.json` |
 | `ui.c` | Display + touch set-up (LVGL 9) and all screens |
 | `console.c` | USB serial command line and file transfer |
 
@@ -232,7 +246,7 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 4. `ui_init()`: QSPI AMOLED + FT6146 touch + LVGL, then all panels are built and hidden.
 5. `imu_init()`: probes 0x6B/0x6A and configures the QMI8658.
 6. `audio_init(gain)`: creates the I2S channel and the ES7210 codec.
-7. `storage_init()`: SD card, or else internal TEST storage.
+7. `storage_init()`: mounts the SD card (two tries) and starts the background retry task.
 8. Starts the IMU, audio and console tasks, sets up the BOOT button, then enters the control loop.
 
 ## B4. Functions by module
@@ -260,7 +274,7 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### settings.c
 | Function | What it does |
 |---|---|
-| `settings_load()` | Reads `side`, `pid`, `gain10` from NVS namespace `logger` (defaults `?`, 1, 30 dB) |
+| `settings_load()` | Reads `side`, `pid`, `gain10`, `aon` (screen always on) from NVS namespace `logger` (defaults `?`, 1, 30 dB, auto-dim) |
 | `settings_save()` | Writes them back. Called on every settings change. |
 
 ### imu.c
@@ -287,9 +301,15 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### storage.c
 | Function | What it does |
 |---|---|
-| `storage_init()` | Tries the SD card over SPI3 (MOSI 1, SCK 2, MISO 3, CS 17, 20 MHz, FAT, 32 KB clusters). If that fails, mounts the internal `storage` partition (FAT with wear levelling, about 27 MB) at `/data`. Creates `BIWATCH/`. |
+| `storage_init()` | Mounts the SD card over SPI3 (MOSI 1, SCK 2, MISO 3, CS 17) via `try_sd()`, tries twice, and starts `sd_watch_task`. There is no internal fallback. |
+| `mount_sd(quiet)` | Tries 20 → 10 → 4 MHz SPI. It stops early on `ESP_FAIL` (card answered, no FAT32/exFAT). Never formats a card. In quiet mode (background) it makes one attempt per call, rotating the clock, and mutes driver logs. |
+| `try_sd()` / `on_mounted()` | Mounts, detects the file system (`FAT32`/`exFAT`), creates `BIWATCH/`, reads free/total space, and sets `storage_state()` |
+| `sd_watch_task()` | Core 1, priority 1. Every 3 s, while not recording and with no usable card, it calls `try_sd(quiet)` (about 27 ms when no card is in) |
+| `storage_sd_lost()` | After a failed START or a write error: unmounts so the background task can remount the card |
+| `storage_state()` | `CHECKING`, `OK`, `NONE`, `UNREADABLE` or `DEV`. Drives the home-screen warning and the START button. |
+| `storage_use_internal()` / `storage_dev_format_exfat()` | Developer only (`devstore`, `devexfat`) |
 | `storage_next_session(pid)` | Scans `BIWATCH/P###/` and returns the highest `S##` + 1 |
-| `storage_session_start()` | Checks free space (≥ 100 MB on SD, ≥ 10 MB in TEST mode), creates `P###/P###_S##_X/`, opens the 3 data files, writes headers and a first `meta.json` (`complete: false`), empties the rings, resets counters, starts the writer task, sets `g.start_us` and `g.recording`, logs `start` |
+| `storage_session_start()` | Checks there is a card and ≥ 100 MB free (skipped for `bench`), creates `P###/P###_S##_X/`, opens the 3 data files, writes headers and a first `meta.json` (`complete: false`), empties the rings, resets counters, starts the writer task, sets `g.start_us` and `g.recording`, logs `start` |
 | `writer_task()` | Loop: drain up to 32 KB of audio, turn IMU rows into CSV text (16 KB buffer), write events. Every 5 s: flush, `fsync`, patch the WAV header. Every 30 s: update free space. Exits once a stop is requested and everything is drained. |
 | `storage_session_stop(why)` | Clears `g.recording`, logs `stop`, waits for the writer, rewrites `meta.json` (`complete: true`), sets the "Saved …" message, prints `SUMMARY` |
 | `write_meta(complete, reason)` | Writes `_meta.json` |
@@ -301,8 +321,8 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | Function | What it does |
 |---|---|
 | `ui_init()` | `display_init()` (LVGL port, BSP panel with an even-pixel rounder, FT6146 touch, brightness), then builds the home, recording, settings, confirm and alert panels |
-| `ui_update()` | Called every 250 ms with the LVGL lock: shows the home or recording panel, refreshes all labels and the mic bar, and dims the screen on inactivity |
-| `on_start / on_stop / on_new / on_confirm / on_settings / on_set / on_alert_ok` | Button callbacks. They only call `app_command()` or change settings and never block. `on_stop` fires only after a 2 s hold. |
+| `ui_update()` | Called every 250 ms with the LVGL lock: shows the home or recording panel, refreshes all labels, the SD warning line, the START colour and the mic bar, and dims the screen on inactivity (unless ALWAYS ON) |
+| `on_start / on_stop / on_new / on_confirm / on_settings / on_set / on_alert_ok` | Button callbacks. They only call `app_command()` or change settings and never block. `on_stop` fires only after a 2 s hold. `on_start` checks the wrist and the SD state first and explains in a dialog why it can't start. |
 | `ui_flash_mark()` | Shows "MARK" for 1 s |
 
 ### console.c
@@ -333,18 +353,19 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | `CONFIG_FREERTOS_HZ=1000` | 10 ms IMU period = exactly 10 ticks |
 | `CONFIG_SPIRAM` octal 80 MHz | 8 MB PSRAM holds the rings |
 | `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` | Console on the watch's USB-C |
-| `CONFIG_I2S_ISR_IRAM_SAFE`, `CONFIG_GDMA_ISR_IRAM_SAFE` | The audio DMA interrupt keeps running while internal flash is written. Without these, TEST mode silently lost about 1% of audio. |
+| `CONFIG_I2S_ISR_IRAM_SAFE`, `CONFIG_GDMA_ISR_IRAM_SAFE` | The audio DMA interrupt keeps running while internal flash is written (NVS, dev storage). Without these, internal-flash recording silently lost about 1% of audio. |
+| `components/fatfs` (vendored) | ESP-IDF's FatFs with `FF_FS_EXFAT 1`, so 64 GB+ exFAT cards mount. See `components/fatfs/README_AudioIMU_Logger.md`. |
 | `CONFIG_FATFS_LFN_HEAP`, `MAX_LFN=255` | Long file names |
 | LVGL Montserrat 14/20/28/40/48 | UI fonts |
-| Partitions | `nvs` 24 KB · `phy_init` · `factory` app 4 MB @0x10000 · `storage` FAT 27.9 MB @0x410000 (TEST mode) |
+| Partitions | `nvs` 24 KB · `phy_init` · `factory` app 4 MB @0x10000 · `storage` FAT 27.9 MB @0x410000 (developer `devstore` only) |
 
 Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor interval, free-space limits, and the 3.4 V low-battery stop.
 
 ## B7. Known limits
 
-- **SD card path not yet tested on hardware.** The pins match another working firmware for this board; an on-device acceptance test is pending.
-- **TEST mode only:** internal-flash writes pause the CPU, so IMU read times can be up to about 40 ms late. The rows are still complete and honestly time-stamped. With nothing writing (`bench`), there were 0 late reads in 6,943.
-- **The card is detected only at power-on.**
+- **A full recording on a real SD card is still to be verified.** The SPI pins are confirmed (a card mounted on another watch), and the exFAT path was tested on internal flash.
+- **Dev storage only:** internal-flash writes pause the CPU, so IMU read times can be up to about 40 ms late. The rows are still complete and honestly time-stamped. With nothing writing (`bench`), there were 0 late reads in 3,125.
+- **Card removal at idle is noticed only at the next START** (START fails, then the card is remounted automatically).
 - **No on-watch speech recognition:** labels come from Whisper offline. On-watch keyword spotting was deliberately left out.
 - **Battery life with screen dimming is not yet measured.**
 

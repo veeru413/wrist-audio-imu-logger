@@ -94,11 +94,12 @@ static void print_status(void)
     char t[32], mac[16];
     board_time_str(t, sizeof(t), "%Y-%m-%d %H:%M:%S");
     board_mac_str(mac, sizeof(mac));
-    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s free_mb=%lu rtc=%s mac=%s bat=%d%% %dmV usb=%d "
+    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s fs=%s free_mb=%lu total_mb=%lu rtc=%s mac=%s bat=%d%% %dmV usb=%d "
            "imu_ok=%d imu_hz=%.2f acc=[%.3f %.3f %.3f] audio_ok=%d mic_peak=%.3f recording=%d session=%s "
            "imu_rows=%lu imu_fail=%lu imu_late=%lu audio_s=%.2f audio_zero=%llu clip=%lu\n",
-           FW_VERSION, g_set.side, g_set.participant, g_set.gain_db, storage_root() ? (storage_is_sd() ? "sd" : "internal_test") : "none",
-           (unsigned long)fr, t, mac, b.percent, b.mv, b.usb, g.imu_ok, g.imu_hz, g.acc_g[0], g.acc_g[1], g.acc_g[2],
+           FW_VERSION, g_set.side, g_set.participant, g_set.gain_db, storage_state() == SD_STATE_OK ? "sd" : storage_state() == SD_STATE_DEV ? "internal_dev"
+           : storage_state() == SD_STATE_UNREADABLE ? "sd_unreadable" : storage_state() == SD_STATE_NONE ? "no_sd" : "checking",
+           storage_fs_type(), (unsigned long)fr, (unsigned long)tot, t, mac, b.percent, b.mv, b.usb, g.imu_ok, g.imu_hz, g.acc_g[0], g.acc_g[1], g.acc_g[2],
            g.audio_ok, g.audio_peak, g.recording, g.recording ? g.session_name : "-", (unsigned long)g.imu_rows,
            (unsigned long)g.imu_fail, (unsigned long)g.imu_late, g.audio_samples / (double)AUDIO_HZ,
            (unsigned long long)g.audio_dropped, (unsigned long)g.audio_clip_chunks);
@@ -106,7 +107,7 @@ static void print_status(void)
 
 static bool path_in_test_storage(const char *p)
 {
-    return !storage_is_sd() && storage_root() && strncmp(p, "/data/", 6) == 0 && !strstr(p, "..");
+    return storage_state() == SD_STATE_DEV && strncmp(p, "/data/", 6) == 0 && !strstr(p, "..");
 }
 
 static void handle(char *line)
@@ -116,7 +117,7 @@ static void handle(char *line)
     if (!cmd) return;
     if (!strcmp(cmd, "help")) {
         printf("commands: status start stop mark [text] side L|R pid N gain DB time YYYY-MM-DD HH:MM:SS "
-               "ls [path] get <path> rm <path> wipe_test reboot\n");
+               "ls [path] get <path> reboot | dev: bench devstore devexfat rm <path> wipe_test\n");
     } else if (!strcmp(cmd, "status")) {
         print_status();
     } else if (!strcmp(cmd, "start")) {
@@ -175,8 +176,16 @@ static void handle(char *line)
     } else if (!strcmp(cmd, "rm") && arg) {
         if (!path_in_test_storage(arg)) { printf("ERR rm only allowed in internal test storage\n"); return; }
         printf(unlink(arg) == 0 || rmdir(arg) == 0 ? "OK removed\n" : "ERR\n");
+    } else if (!strcmp(cmd, "devstore")) {
+        esp_err_t e = storage_use_internal();
+        printf(e == ESP_OK ? "OK internal DEV storage mounted at /data (%s) - not for real data\n" : "ERR %s\n",
+               e == ESP_OK ? storage_fs_type() : esp_err_to_name(e));
+    } else if (!strcmp(cmd, "devexfat")) {
+        esp_err_t e = storage_dev_format_exfat();
+        printf(e == ESP_OK ? "OK DEV storage re-formatted as %s\n" : "ERR %s\n",
+               e == ESP_OK ? storage_fs_type() : esp_err_to_name(e));
     } else if (!strcmp(cmd, "wipe_test")) {
-        if (storage_is_sd() || !storage_root() || g.recording) { printf("ERR only in test mode, not recording\n"); return; }
+        if (storage_state() != SD_STATE_DEV || g.recording) { printf("ERR only with devstore, not recording\n"); return; }
         esp_err_t e = esp_vfs_fat_spiflash_format_rw_wl("/data", "storage");
         mkdir("/data/BIWATCH", 0775);
         storage_refresh_free();
