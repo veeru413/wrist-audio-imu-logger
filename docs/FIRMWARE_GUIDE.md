@@ -89,7 +89,7 @@ To tell the side buttons apart: during a recording, a short press that makes **M
   | **NO SD CARD - insert a card** | No card answered. Insert or reseat it; it is detected within about 3 s, no restart needed. |
   | **SD CARD NOT READABLE** | The card answered but isn't FAT32/exFAT (e.g. NTFS or damaged). Copy its files off on a laptop and format it as FAT32 or exFAT. |
   | **SD CARD FULL - copy data off** | Less than 100 MB free: START is blocked |
-  | *SD card almost full* (amber) | Less than 2 GB free (about 9 h of recording left) |
+  | *SD card almost full* (amber) | Less than 2 GB free (about 14 h of recording left; one hour uses about 140 MB) |
   | *DEV STORAGE - not for data* (amber) | A developer mounted internal flash over USB (`devstore`); a reboot clears it |
   | *Restarted after crash / watchdog / low voltage* (bottom line) | The watch restarted by itself. Note the time on the session sheet and tell the developer. |
 - **Automatic stop**, with files saved properly, when:
