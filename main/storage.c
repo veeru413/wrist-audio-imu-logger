@@ -25,6 +25,7 @@
 #include "diskio_wl.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
+#include "driver/sdmmc_host.h"
 #include "driver/spi_common.h"
 #include "driver/gpio.h"
 #include "freertos/task.h"
@@ -33,10 +34,11 @@
 
 static const char *TAG = "STORAGE";
 
-#define PIN_SD_MOSI 1
-#define PIN_SD_SCK  2
-#define PIN_SD_MISO 3
-#define PIN_SD_CS   17
+// The card slot is wired for both bus modes: native SD mode (1-bit) CMD/CLK/D0/D3 = SPI MOSI/SCK/MISO/CS.
+#define PIN_SD_MOSI 1    // SD mode: CMD
+#define PIN_SD_SCK  2    // SD mode: CLK
+#define PIN_SD_MISO 3    // SD mode: D0
+#define PIN_SD_CS   17   // SD mode: D3 (must be high when the card is reset, or it enters SPI mode)
 
 #define FSYNC_EVERY_US   (5 * 1000000LL)
 #define FREECHECK_EVERY_US (30 * 1000000LL)
@@ -48,7 +50,11 @@ static const char *volatile s_root = NULL;
 static volatile sd_state_t s_state = SD_STATE_CHECKING;
 static char s_fs_type[8] = "-";
 static uint32_t s_mount_khz;
+static bool s_spi;                             // mounted card runs in SPI mode (fallback) instead of SD mode
 static volatile esp_err_t s_sd_err = ESP_OK;   // last mount result
+static volatile esp_err_t s_sdmode_err = ESP_OK;   // last native-SD-mode result (shown next to s_sd_err)
+static volatile int s_io_busy;                 // USB console is listing / sending files: no presence check
+static SemaphoreHandle_t s_mnt_lock;           // mount / unmount / card check vs session start / stop
 static volatile bool s_need_scan;              // card mounted, free space not counted yet
 static uint32_t s_scan_ms;
 static TaskHandle_t s_watch;
@@ -97,6 +103,9 @@ const char *storage_root(void) { return s_root; }
 sd_state_t storage_state(void) { return s_state; }
 const char *storage_fs_type(void) { return s_fs_type; }
 esp_err_t storage_sd_err(void) { return s_sd_err; }
+esp_err_t storage_sdmode_err(void) { return s_sdmode_err; }
+const char *storage_sd_bus(void) { return !s_sd ? "-" : s_spi ? "spi" : "sd1bit"; }
+void storage_io_busy(bool busy) { if (busy) s_io_busy++; else if (s_io_busy > 0) s_io_busy--; }
 uint32_t storage_scan_ms(void) { return s_scan_ms; }
 
 // ---- SD bus flush --------------------------------------------------------------------
@@ -178,33 +187,77 @@ static esp_err_t mount_sd_at(int khz)
     return e;
 }
 
-// Try the card at 20, 10 and 4 MHz (recording needs only ~45 kB/s). ESP_FAIL from the mount means
-// the card answered but has no FAT32/exFAT file system; a slower clock will not help then.
+// Native SD mode, 1 data line: the bus every SD card must support, and the one Waveshare's own
+// board support package uses for this slot. (SPI mode is optional for cards: some, often large
+// SDXC cards, do not work in it.)
+static esp_err_t mount_sdmode_at(int khz)
+{
+    gpio_config_t d3 = {.pin_bit_mask = 1ULL << PIN_SD_CS, .mode = GPIO_MODE_OUTPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+    gpio_config(&d3);
+    gpio_set_level(PIN_SD_CS, 1);   // D3 high while the card is reset: it stays in SD mode
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.max_freq_khz = khz;
+    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot.width = 1;
+    slot.clk = PIN_SD_SCK;
+    slot.cmd = PIN_SD_MOSI;
+    slot.d0 = PIN_SD_MISO;
+    slot.d1 = slot.d2 = slot.d3 = GPIO_NUM_NC;
+    slot.d4 = slot.d5 = slot.d6 = slot.d7 = GPIO_NUM_NC;
+    slot.cd = SDMMC_SLOT_NO_CD;
+    slot.wp = SDMMC_SLOT_NO_WP;
+    slot.flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP;   // in addition to the board's own pull-ups
+    esp_vfs_fat_sdmmc_mount_config_t mc = {.format_if_mount_failed = false, .max_files = 8,   // never format
+                                           .allocation_unit_size = 32 * 1024};
+    esp_err_t e = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mc, &s_card);
+    if (e != ESP_OK) gpio_reset_pin(PIN_SD_CS);
+    return e;
+}
+
+// Mount the card: native SD mode first (20, then 10 MHz), then SPI mode (20, 10, 4 MHz).
+// ESP_FAIL from a mount means the card answered but has no FAT32/exFAT file system: another bus
+// or a slower clock will not help then. A card that was used in SPI mode stays in SPI mode until
+// it loses power, so it does not answer in SD mode (timeout) and is picked up by the SPI fallback.
 static esp_err_t mount_sd(bool quiet)
 {
     static const int khz[] = {20000, 10000, 4000};
-    static const char *tags[] = {"vfs_fat_sdmmc", "sdmmc_common", "sdmmc_sd", "sdmmc_init", "sdspi_host", "gpio"};
-    esp_log_level_t lv[6];
-    for (int i = 0; i < 6; i++) {
+    static const char *tags[] = {"vfs_fat_sdmmc", "sdmmc_common", "sdmmc_sd", "sdmmc_init", "sdspi_host",
+                                 "sdmmc_periph", "sdmmc_req", "sdmmc_cmd", "gpio"};
+    enum { NT = sizeof(tags) / sizeof(tags[0]) };
+    esp_log_level_t lv[NT];
+    for (int i = 0; i < NT; i++) {
         lv[i] = esp_log_level_get(tags[i]);
         if (quiet) esp_log_level_set(tags[i], ESP_LOG_NONE);   // background retry: keep the console clean
+        else if (!strcmp(tags[i], "gpio")) esp_log_level_set(tags[i], ESP_LOG_WARN);  // pin set-up lines are noise
     }
     esp_err_t e = ESP_FAIL;
-    esp_log_level_t glv = esp_log_level_get("gpio");
-    if (!quiet) esp_log_level_set("gpio", ESP_LOG_WARN);   // pin set-up lines are noise here
-    int stuck = sd_flush_bus();
-    if (!quiet) esp_log_level_set("gpio", glv);
-    // an idle card answers the flush bytes with a few status bytes; a stuck transfer gives hundreds
-    if (stuck > 8) ESP_LOGW(TAG, "SD card was still in a transfer (%d bytes) - flushed", stuck);
-    static unsigned rot;   // background retries: one attempt each, rotating 20 -> 10 -> 4 MHz
-    for (int i = 0; i < 3; i++) {
-        int k = quiet ? (int)(rot++ % 3) : i;
-        e = mount_sd_at(khz[k]);
-        if (e == ESP_OK) { s_mount_khz = khz[k]; break; }
-        if (e == ESP_FAIL || quiet) break;
+    // 1) native SD mode
+    for (int i = 0; i < 2; i++) {
+        e = mount_sdmode_at(khz[i]);
+        if (quiet && e == ESP_ERR_TIMEOUT && i == 0) {
+            // no answer: no card, a card still in SPI mode, or a card being pushed in right now.
+            // Ask once more before SPI mode is tried, which would lock a fresh card into SPI mode.
+            vTaskDelay(pdMS_TO_TICKS(500));
+            e = mount_sdmode_at(khz[0]);
+        }
+        if (e == ESP_OK) { s_spi = false; s_mount_khz = khz[i]; break; }
+        if (e == ESP_FAIL || e == ESP_ERR_TIMEOUT) break;   // no file system / no answer: 10 MHz will not help
     }
-    if (quiet)
-        for (int i = 0; i < 6; i++) esp_log_level_set(tags[i], lv[i]);
+    s_sdmode_err = e;
+    if (e != ESP_OK && e != ESP_FAIL) {
+        // 2) SPI mode
+        int stuck = sd_flush_bus();
+        // an idle card answers the flush bytes with a few status bytes; a stuck transfer gives hundreds
+        if (stuck > 8) ESP_LOGW(TAG, "SD card was still in a transfer (%d bytes) - flushed", stuck);
+        static unsigned rot;   // background retries: one SPI attempt each, rotating 20 -> 10 -> 4 MHz
+        for (int i = 0; i < 3; i++) {
+            int k = quiet ? (int)(rot++ % 3) : i;
+            e = mount_sd_at(khz[k]);
+            if (e == ESP_OK) { s_spi = true; s_mount_khz = khz[k]; break; }
+            if (e == ESP_FAIL || quiet) break;
+        }
+    }
+    for (int i = 0; i < NT; i++) esp_log_level_set(tags[i], lv[i]);
     return e;
 }
 
@@ -283,8 +336,8 @@ static void on_mounted(const char *root, bool sd, sd_state_t st)
     s_state = st;
     char spd[96] = "";
     if (sd && s_card)
-        snprintf(spd, sizeof(spd), ", SPI %lu kHz, card %s %s %llu MB, free space counted in %lu ms",
-                 (unsigned long)s_mount_khz, s_card->cid.name, (s_card->ocr & SD_OCR_SDHC_CAP) ? "SDHC/XC" : "SDSC",
+        snprintf(spd, sizeof(spd), ", %s %lu kHz, card %s %s %llu MB, free space counted in %lu ms",
+                 s_spi ? "SPI mode" : "SD mode 1-bit", (unsigned long)s_mount_khz, s_card->cid.name, (s_card->ocr & SD_OCR_SDHC_CAP) ? "SDHC/XC" : "SDSC",
                  (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size >> 20, (unsigned long)s_scan_ms);
     ESP_LOGI(TAG, "%s mounted at %s (%s%s): %lu MB free of %lu MB", sd ? "SD card" : "Internal DEV storage", root,
              s_fs_type, spd, (unsigned long)s_free_mb, (unsigned long)s_total_mb);
@@ -293,8 +346,9 @@ static void on_mounted(const char *root, bool sd, sd_state_t st)
 static void sd_unmount(void)
 {
     s_root = NULL;
-    esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
-    spi_bus_free(SPI3_HOST);
+    esp_vfs_fat_sdcard_unmount("/sdcard", s_card);   // also de-initialises the SD or SPI host
+    if (s_spi) spi_bus_free(SPI3_HOST);
+    else gpio_reset_pin(PIN_SD_CS);
     s_card = NULL;
     s_sd = false;
     s_need_scan = false;
@@ -338,18 +392,42 @@ void storage_sd_lost(void)
     ESP_LOGW(TAG, "SD card lost -> unmounted, waiting for a card");
 }
 
+// Is the mounted card still there? CMD13 (status) needs no file system access; both SD drivers
+// serialise single commands, so it cannot cut into a transfer of another task.
+static bool sd_card_answers(void)
+{
+    for (int i = 0; i < 3; i++) {
+        if (sdmmc_get_status(s_card) == ESP_OK) return true;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return false;
+}
+
 static void sd_watch_task(void *arg)
 {
     for (;;) {
         if (s_need_scan && !g.recording) {
-            finish_sd_mount();
+            xSemaphoreTake(s_mnt_lock, portMAX_DELAY);
+            if (s_need_scan && !g.recording) finish_sd_mount();
+            xSemaphoreGive(s_mnt_lock);
             continue;
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
-        if (!s_sd && !s_root && !g.recording) {
+        if (g.recording) continue;
+        if (!s_sd && !s_root) {
+            xSemaphoreTake(s_mnt_lock, portMAX_DELAY);
             int64_t t0 = esp_timer_get_time();
-            bool ok = try_sd(true);
+            bool ok = !g.recording && !s_sd && !s_root && try_sd(true);
+            xSemaphoreGive(s_mnt_lock);
             ESP_LOGD(TAG, "SD retry %s (%lld ms)", ok ? "OK" : "no card", (esp_timer_get_time() - t0) / 1000);
+        } else if (s_sd && s_root && !s_io_busy && xSemaphoreTake(s_mnt_lock, 0) == pdTRUE) {
+            // card pulled out (or swapped) while idle: drop it, so the screen says so and the next
+            // card is mounted fresh instead of being written with the old card's file system state
+            if (s_sd && s_root && !g.recording && !s_io_busy && !sd_card_answers()) {
+                ESP_LOGW(TAG, "SD card does not answer any more (removed?)");
+                storage_sd_lost();
+            }
+            xSemaphoreGive(s_mnt_lock);
         }
     }
 }
@@ -357,15 +435,16 @@ static void sd_watch_task(void *arg)
 esp_err_t storage_init(void)
 {
     s_writer_done = xSemaphoreCreateBinary();
+    s_mnt_lock = xSemaphoreCreateMutex();
     int64_t t0 = esp_timer_get_time();
     if (!try_sd(false)) {
         vTaskDelay(pdMS_TO_TICKS(300));   // some cards need a moment after power-up
         try_sd(false);
     }
     if (!s_sd)
-        ESP_LOGW(TAG, "%s (%s, %lld ms) - recording disabled until a card is inserted",
+        ESP_LOGW(TAG, "%s (SD mode: %s, SPI mode: %s, %lld ms) - recording disabled until a card is inserted",
                  s_state == SD_STATE_UNREADABLE ? "SD card found but it has no FAT32/exFAT file system" : "No SD card",
-                 esp_err_to_name(s_sd_err), (esp_timer_get_time() - t0) / 1000);
+                 esp_err_to_name(s_sdmode_err), esp_err_to_name(s_sd_err), (esp_timer_get_time() - t0) / 1000);
     xTaskCreatePinnedToCore(sd_watch_task, "sdwatch", 4096, NULL, 1, &s_watch, 1);
     return s_sd ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
@@ -476,7 +555,7 @@ static void write_meta(bool complete, const char *stop_reason)
             "{\n"
             "  \"firmware\": \"%s %s\",\n  \"build\": \"%s %s\",\n  \"device_mac\": \"%s\",\n"
             "  \"session\": \"%s\",\n  \"participant\": \"P%03d\",\n  \"session_no\": %d,\n  \"wrist\": \"%s\",\n"
-            "  \"storage\": \"%s\",\n  \"filesystem\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
+            "  \"storage\": \"%s\",\n  \"filesystem\": \"%s\",\n  \"sd_bus\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
             "  \"rtc_valid\": %s,\n  \"start_rtc\": \"%s\",\n  \"stop_rtc\": \"%s\",\n"
             "  \"clock\": \"t_us = microseconds since start on this watch's clock (imu.csv, events.csv)\",\n"
             "  \"imu\": {\"sensor\": \"QMI8658\", \"file\": \"%s_imu.csv\", \"grid_hz\": %d, \"sensor_odr_hz\": %.1f,\n"
@@ -491,7 +570,7 @@ static void write_meta(bool complete, const char *stop_reason)
             "  \"battery_end\": {\"percent\": %d, \"mv\": %d}\n"
             "}\n",
             FW_NAME, FW_VERSION, __DATE__, __TIME__, mac, g.session_name, g_set.participant, s_session_no,
-            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_dev", s_fs_type, complete ? "true" : "false",
+            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_dev", s_fs_type, storage_sd_bus(), complete ? "true" : "false",
             stop_reason, board_rtc_valid() ? "true" : "false", s_start_rtc, complete ? stop_rtc : "",
             g.session_name, IMU_HZ, IMU_ODR_HZ, IMU_ACC_RANGE_G, IMU_GYR_RANGE_DPS,
             (unsigned long)st_imu_rows_written, (unsigned long)(st_imu_rows_written ? st_last_n + 1 : 0),
@@ -601,7 +680,7 @@ static void drain_rings(void)
     while (xQueueReceive(g.ev_q, &ev, 0) == pdTRUE) {}
 }
 
-esp_err_t storage_session_start(void)
+static esp_err_t session_start_locked(void)
 {
     if (g.recording || s_writer) return ESP_ERR_INVALID_STATE;
     if (!g_bench) {
@@ -678,7 +757,7 @@ files_open:
     return ESP_OK;
 }
 
-void storage_session_stop(stop_reason_t why)
+static void session_stop_locked(stop_reason_t why)
 {
     if (!g.recording) return;
     g.recording = false;
@@ -703,4 +782,21 @@ void storage_session_stop(stop_reason_t why)
            st_anchor_t ? st_anchor_samples * 1e6 / (double)st_anchor_t : 0.0,
            (long long)(st_dev_min == INT64_MAX ? 0 : st_dev_min), (long long)(st_dev_max == INT64_MIN ? 0 : st_dev_max),
            (unsigned long long)g.audio_dropped, (unsigned long)st_events);
+}
+
+// START / STOP hold the mount lock, so the background card check never unmounts the card while a
+// session is being opened or closed (STOP clears g.recording before it writes meta.json).
+esp_err_t storage_session_start(void)
+{
+    xSemaphoreTake(s_mnt_lock, portMAX_DELAY);
+    esp_err_t e = session_start_locked();
+    xSemaphoreGive(s_mnt_lock);
+    return e;
+}
+
+void storage_session_stop(stop_reason_t why)
+{
+    xSemaphoreTake(s_mnt_lock, portMAX_DELAY);
+    session_stop_locked(why);
+    xSemaphoreGive(s_mnt_lock);
 }

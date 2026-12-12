@@ -1,6 +1,6 @@
 # AudioIMU_Logger: How the Watch Software Works
 
-Firmware **1.1.1** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
+Firmware **1.1.2** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
 Part A is for the person **using** the watch. Part B is for whoever **maintains** the code.
 
 - The step-by-step data-collection procedure for experimenters is shared separately with the team.
@@ -57,7 +57,7 @@ Each watch records **on its own**, with no phone and no Bluetooth. Audio and IMU
 | **LEFT / RIGHT** | Sets which wrist this watch is worn on. The side goes into every file name (`_L` / `_R`). START refuses to begin until a side is set. |
 | **Participant – / +** | Corrects the participant number (1–999). Use it if the two watches don't match. |
 | **Mic gain – / +** | Microphone gain in 3 dB steps (0–36 dB). The default is 30 dB. Lower it if the level bar turns red on normal speech. |
-| Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space. Without a card it shows the reason, e.g. `no SD card (code 0x107)`: send a photo of it to the developer. |
+| Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space. Without a card it shows the reason as two codes, SD mode / SPI mode, e.g. `no SD card (code 107/107)` (107 = the card did not answer): send a photo of it to the developer. |
 | **SCREEN AUTO-DIM / ALWAYS ON** | Tap to switch. AUTO-DIM (default) lowers brightness to 35 % when untouched; ALWAYS ON never dims. |
 | **DONE** | Back to home |
 
@@ -175,7 +175,7 @@ python tools/watch_cli.py COM7 pull OUT_DIR      # download sessions from the de
 | Command | What it does |
 |---|---|
 | `help` | List commands |
-| `status` | Firmware, side, participant, gain, storage, free MB, last SD error (`sd_err`), free-space count time (`scan_ms`), clock, battery, IMU Hz and live acceleration, mic peak, recording counters |
+| `status` | Firmware, side, participant, gain, storage, free MB, SD bus (`sd_bus` = `sd1bit` or `spi`), last SD errors (`sd_err` overall, `sdmode_err` for SD mode), free-space count time (`scan_ms`), clock, battery, IMU Hz and live acceleration, mic peak, recording counters |
 | `start` / `stop` | Same as the screen buttons |
 | `mark [text]` | Adds a mark event while recording |
 | `side L` / `side R` | Sets the wrist (not while recording) |
@@ -301,20 +301,22 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### storage.c
 | Function | What it does |
 |---|---|
-| `storage_init()` | Mounts the SD card over SPI3 (MOSI 1, SCK 2, MISO 3, CS 17) via `try_sd()`, tries twice, and starts `sd_watch_task`, which counts the free space. There is no internal fallback. |
-| `sd_flush_bus()` | Before every mount: ends any transfer the card was left in by a restart (stop token 0xFD, 600 idle bytes, CMD12, wait for not-busy), bit-banged on the free SD pins. An idle card ignores it; it cannot write data. |
-| `mount_sd(quiet)` | Tries 20 → 10 → 4 MHz SPI. It stops early on `ESP_FAIL` (card answered, no FAT32/exFAT). Never formats a card. In quiet mode (background) it makes one attempt per call, rotating the clock, and mutes driver logs. |
-| `try_sd()` | Mounts and remembers the result (`storage_sd_err()`). On success the state is `CHECKING` until the free space is counted. |
+| `storage_init()` | Mounts the SD card via `try_sd()`, tries twice, and starts `sd_watch_task`, which counts the free space. There is no internal fallback. The slot is wired for both bus modes: SD-mode CLK/CMD/D0/D3 = GPIO 2/1/3/17 = SPI SCK/MOSI/MISO/CS. |
+| `mount_sdmode_at(khz)` | Native SD mode, 1 data line, on the SDMMC host (as in Waveshare's BSP), internal pull-ups on. Holds D3 (GPIO 17) high, so the card's reset (CMD0) keeps it in SD mode: CMD0 with D3 low would switch it into SPI mode until it loses power. |
+| `mount_sd_at(khz)` | SPI mode on SPI3 (the only mode up to 1.1.1), now the fallback |
+| `sd_flush_bus()` | Before every SPI-mode mount: ends any transfer the card was left in by a restart (stop token 0xFD, 600 idle bytes, CMD12, wait for not-busy), bit-banged on the free SD pins. An idle card ignores it; it cannot write data. |
+| `mount_sd(quiet)` | SD mode at 20, then 10 MHz; if the card does not answer in SD mode (timeout) or fails there, SPI mode at 20 → 10 → 4 MHz. It stops early on `ESP_FAIL` (card answered, no FAT32/exFAT). Never formats a card. A card used in SPI mode stays in it until power is lost: it times out in SD mode and mounts through the SPI fallback. In quiet mode (background) a timeout in SD mode is retried once after 500 ms before SPI mode is tried (a card being pushed in must not be locked into SPI mode), there is one SPI attempt per call with a rotating clock, and driver logs are muted. |
+| `try_sd()` | Mounts and remembers the results (`storage_sd_err()`, `storage_sdmode_err()`; the bus in use is `storage_sd_bus()`). On success the state is `CHECKING` until the free space is counted. |
 | `count_free_and_type()` / `fast_fat32_count()` | Runs in `sd_watch_task`. Counts free clusters instead of trusting the FAT32 FSINFO hint (`FF_FS_NOFSINFO 1`). For FAT32 it reads the FAT 32 sectors at a time (about 1.3 MB/s) and hands the count to FatFs; exFAT and FAT16 use FatFs's own count. |
-| `finish_sd_mount()` / `on_mounted()` | Creates `BIWATCH/`, reads free/total space, logs card name, size, SPI speed and count time, and sets the state to `OK` |
-| `sd_watch_task()` | Core 1, priority 1. Finishes a new mount (free-space count) right away; otherwise, every 3 s while not recording and with no card, it calls `try_sd(quiet)` (a few tens of ms when no card is in) |
-| `storage_sd_lost()` | After a failed START or a write error: unmounts so the background task can remount the card |
+| `finish_sd_mount()` / `on_mounted()` | Creates `BIWATCH/`, reads free/total space, logs card name, size, bus mode, clock and count time, and sets the state to `OK` |
+| `sd_watch_task()` | Core 1, priority 1. Finishes a new mount (free-space count) right away. Otherwise, every 3 s while not recording: with no card it calls `try_sd(quiet)`; with a card it sends CMD13 (`sd_card_answers()`, 3 tries) and calls `storage_sd_lost()` if the card no longer answers (pulled out or swapped). The card check is skipped while the console lists or sends files (`storage_io_busy()`), and it only runs when it gets the mount lock, which START and STOP hold. |
+| `storage_sd_lost()` | After a failed START, a write error or a failed card check: unmounts so the background task can remount the card |
 | `storage_state()` | `CHECKING`, `OK`, `NONE`, `UNREADABLE` or `DEV`. Drives the home-screen warning and the START button. |
 | `storage_use_internal()` / `storage_dev_format_exfat()` | Developer only (`devstore`, `devexfat`) |
 | `storage_next_session(pid)` | Scans `BIWATCH/P###/` and returns the highest `S##` + 1 |
-| `storage_session_start()` | Checks there is a card and ≥ 100 MB free (skipped for `bench`), creates `P###/P###_S##_X/`, opens the 3 data files, writes headers and a first `meta.json` (`complete: false`), empties the rings, resets counters, starts the writer task, sets `g.start_us` and `g.recording`, logs `start` |
+| `storage_session_start()` | Holds the mount lock. Checks there is a card and ≥ 100 MB free (skipped for `bench`), creates `P###/P###_S##_X/`, opens the 3 data files, writes headers and a first `meta.json` (`complete: false`), empties the rings, resets counters, starts the writer task, sets `g.start_us` and `g.recording`, logs `start` |
 | `writer_task()` | Loop: drain up to 32 KB of audio, turn IMU rows into CSV text (16 KB buffer), write events. Every 5 s: flush, `fsync`, patch the WAV header. Every 30 s: update free space. Exits once a stop is requested and everything is drained. |
-| `storage_session_stop(why)` | Clears `g.recording`, logs `stop`, waits for the writer, rewrites `meta.json` (`complete: true`), sets the "Saved …" message, prints `SUMMARY` |
+| `storage_session_stop(why)` | Holds the mount lock (the card check must not unmount while `meta.json` is written). Clears `g.recording`, logs `stop`, waits for the writer, rewrites `meta.json` (`complete: true`), sets the "Saved …" message, prints `SUMMARY` |
 | `write_meta(complete, reason)` | Writes `_meta.json` |
 | `wav_header(f, bytes)` | Writes or updates the 44-byte RIFF header in place |
 | `storage_free_mb / storage_refresh_free / storage_is_sd / storage_root` | Free space (cached) and storage type |
@@ -367,9 +369,9 @@ Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor in
 ## B7. Known limits
 
 - **Only the first partition of a card is used.** A card with several partitions (e.g. a Raspberry Pi card) records into its first FAT32/exFAT partition.
-- **Tested on SD:** a 90 s recording on a real card (FAT32) was complete (0 late, 0 gaps). Long (1 h+) recordings and an L+R pair are still to be verified on SD.
+- **Tested on SD:** recordings of 90 s (SPI mode) and 69 s (SD mode) on a real FAT32 card were complete (0 late, 0 gaps). Not yet tested: exFAT on a real card, and the 128 GB card that failed in SPI mode. Long (1 h+) recordings and an L+R pair are still to be verified on SD.
 - **Dev storage only:** internal-flash writes pause the CPU, so IMU read times can be up to about 40 ms late. The rows are still complete and honestly time-stamped. With nothing writing (`bench`), there were 0 late reads in 3,125.
-- **Card removal at idle is noticed only at the next START** (START fails, then the card is remounted automatically).
+- **Card removal is noticed within about 3 s while idle**, but not during a recording: a card pulled out while recording stops the session with a storage error.
 - **No on-watch speech recognition:** labels come from Whisper offline. On-watch keyword spotting was deliberately left out.
 - **Battery life with screen dimming is not yet measured.**
 

@@ -16,7 +16,7 @@
 #include "esp_err.h"
 
 #define FW_NAME     "AudioIMU_Logger"
-#define FW_VERSION  "1.1.1"
+#define FW_VERSION  "1.1.2"
 
 // ---- stream parameters -------------------------------------------------------------
 #define IMU_HZ              100
@@ -135,6 +135,9 @@ esp_err_t   storage_init(void);           // mounts the SD card; retries in the 
 sd_state_t  storage_state(void);
 const char *storage_fs_type(void);        // "FAT32", "exFAT", ...
 esp_err_t   storage_sd_err(void);         // last SD mount result (shown in SETTINGS when there is no card)
+esp_err_t   storage_sdmode_err(void);     // last native-SD-mode result (SPI mode is the fallback)
+const char *storage_sd_bus(void);        // "sd1bit", "spi" or "-" (no card)
+void        storage_io_busy(bool busy);   // console file listing / transfer in progress: no card check
 uint32_t    storage_scan_ms(void);        // time the last free-space count took
 void        storage_sd_lost(void);        // unmount after a failure; background task remounts
 esp_err_t   storage_use_internal(void);   // dev only

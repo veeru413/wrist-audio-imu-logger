@@ -159,8 +159,8 @@ static void refresh_settings_view(void)
     case SD_STATE_DEV: snprintf(card, sizeof(card), "DEV internal storage"); break;
     case SD_STATE_CHECKING: snprintf(card, sizeof(card), "SD card: checking..."); break;
     case SD_STATE_UNREADABLE: snprintf(card, sizeof(card), "SD card: no FAT32/exFAT"); break;
-    default:   // the code tells the developer why (0x107 = card did not answer)
-        snprintf(card, sizeof(card), "no SD card (code 0x%x)", (unsigned)storage_sd_err());
+    default:   // codes for the developer: SD mode / SPI mode (0x107 = card did not answer)
+        snprintf(card, sizeof(card), "no SD card (code %x/%x)", (unsigned)storage_sdmode_err(), (unsigned)storage_sd_err());
         break;
     }
     board_mac_str(mac, sizeof(mac));

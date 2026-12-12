@@ -94,13 +94,13 @@ static void print_status(void)
     char t[32], mac[16];
     board_time_str(t, sizeof(t), "%Y-%m-%d %H:%M:%S");
     board_mac_str(mac, sizeof(mac));
-    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s fs=%s free_mb=%lu total_mb=%lu sd_err=0x%x scan_ms=%lu "
+    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s fs=%s free_mb=%lu total_mb=%lu sd_bus=%s sd_err=0x%x sdmode_err=0x%x scan_ms=%lu "
            "rtc=%s mac=%s bat=%d%% %dmV usb=%d "
            "imu_ok=%d imu_hz=%.2f acc=[%.3f %.3f %.3f] audio_ok=%d mic_peak=%.3f recording=%d session=%s "
            "imu_rows=%lu imu_fail=%lu imu_late=%lu audio_s=%.2f audio_zero=%llu clip=%lu\n",
            FW_VERSION, g_set.side, g_set.participant, g_set.gain_db, storage_state() == SD_STATE_OK ? "sd" : storage_state() == SD_STATE_DEV ? "internal_dev"
            : storage_state() == SD_STATE_UNREADABLE ? "sd_unreadable" : storage_state() == SD_STATE_NONE ? "no_sd" : "checking",
-           storage_fs_type(), (unsigned long)fr, (unsigned long)tot, (unsigned)storage_sd_err(),
+           storage_fs_type(), (unsigned long)fr, (unsigned long)tot, storage_sd_bus(), (unsigned)storage_sd_err(), (unsigned)storage_sdmode_err(),
            (unsigned long)storage_scan_ms(), t, mac, b.percent, b.mv, b.usb, g.imu_ok, g.imu_hz, g.acc_g[0], g.acc_g[1], g.acc_g[2],
            g.audio_ok, g.audio_peak, g.recording, g.recording ? g.session_name : "-", (unsigned long)g.imu_rows,
            (unsigned long)g.imu_fail, (unsigned long)g.imu_late, g.audio_samples / (double)AUDIO_HZ,
@@ -163,13 +163,17 @@ static void handle(char *line)
         char p[128];
         snprintf(p, sizeof(p), "%s", arg ? arg : (storage_root() ? storage_root() : "/"));
         printf("#LS %s\n", p);
+        storage_io_busy(true);
         list_dir(p, 0);
+        storage_io_busy(false);
         printf("#LSEND\n");
     } else if (!strcmp(cmd, "get") && arg) {
         char *sp = strrchr(arg, ' ');
         long off = 0;
         if (sp && sp[1] >= '0' && sp[1] <= '9') { off = atol(sp + 1); *sp = 0; }
+        storage_io_busy(true);
         send_file(arg, off);
+        storage_io_busy(false);
     } else if (!strcmp(cmd, "bench")) {
         extern bool g_bench;
         if (g.recording) { printf("ERR recording\n"); return; }

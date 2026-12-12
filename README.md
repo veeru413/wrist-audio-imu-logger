@@ -12,12 +12,12 @@ How the firmware works, function by function, and how to use the watch: [`docs/F
 The step-by-step experimenter procedure is shared separately with the data-collection team.
 
 ## Flash a watch: no install needed (Chrome or Edge on a laptop)
-1. Open [`release/AudioIMU_Logger_v1.1.1_merged_0x0.bin`](release/AudioIMU_Logger_v1.1.1_merged_0x0.bin) above and click the **download** button (↓, "Download raw file") at the top right of the file view.
+1. Open [`release/AudioIMU_Logger_v1.1.2_merged_0x0.bin`](release/AudioIMU_Logger_v1.1.2_merged_0x0.bin) above and click the **download** button (↓, "Download raw file") at the top right of the file view.
 2. Open **https://espressif.github.io/esptool-js/** in **Chrome or Edge**. Type it exactly, with `esptool-js` and the final `/`. Firefox can't use USB.
 3. Plug the watch into the laptop with a USB-C data cable. Set **Baudrate** to `921600` and click **Connect**. Pick the port named **USB JTAG/serial debug unit**.
    - If nothing connects: unplug, **hold the BOOT side button while plugging the cable in**, then click Connect again.
 4. Under *Program*, set **Flash Address** to `0x0`. Choose the downloaded `.bin` and click **Program**. Wait about 30 s until it finishes.
-5. Unplug the watch, hold power **10 s** to switch it off, then press power to switch it on. The home screen shows **AudioIMU_Logger 1.1.1**.
+5. Unplug the watch, hold power **10 s** to switch it off, then press power to switch it on. The home screen shows **AudioIMU_Logger 1.1.2**.
 6. Tap **SETTINGS** and choose **LEFT** or **RIGHT** for this watch. Flashing resets the settings, so also check the participant number, gain and screen mode. With an SD card inserted, the top line shows **SD free/total GB free**, e.g. `SD 58.9/59.5 GB free`.
 
 The old firmware on the watch is replaced. Files on the SD card are not touched.
@@ -32,10 +32,15 @@ pio run -t upload --upload-port COM7
 
 **Flashing other watches without PlatformIO:**
 ```
-python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 release/AudioIMU_Logger_v1.1.1_merged_0x0.bin
+python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 release/AudioIMU_Logger_v1.1.2_merged_0x0.bin
 ```
 You can also use https://espressif.github.io/esptool-js/ with the merged bin at address 0x0.
 After flashing, set the wrist in SETTINGS.
+
+## Changes in 1.1.2 (2026-12-12)
+- **Native SD mode first, SPI mode as fallback.** Up to 1.1.1 the card was only driven in SPI mode. SPI mode is optional for SD cards and some cards, often large SDXC ones, do not work in it: a 128 GB card showed NO SD CARD on 1.1.0 and 1.1.1 while an 8 GB card worked. The watch now mounts the card in native SD mode, 1 data line (CLK 2, CMD 1, D0 3, D3 17 held high), which every SD card supports and which Waveshare's own board support package uses for this slot. If the card does not answer in SD mode it falls back to SPI mode as before. A card that was used in SPI mode stays in SPI mode until it loses power, so right after an update from 1.1.x the first mount is in SPI mode; after the card is re-inserted or the watch is switched off and on, it runs in SD mode.
+- **A card pulled out or swapped while the watch is on is noticed** within about 3 s (status command CMD13 while idle). The screen says NO SD CARD and the next card is mounted fresh. Before, the watch kept showing the old card until START failed. The check pauses while recording, while START / STOP open or close files, and during USB listing / downloads.
+- SETTINGS shows two codes without a card: `no SD card (code 107/107)` = SD mode / SPI mode (107 = the card did not answer). The console `status` adds `sd_bus` (`sd1bit` / `spi`) and `sdmode_err`; `meta.json` adds `"sd_bus"`.
 
 ## Changes in 1.1.1 (2026-12-12)
 - **Correct free space on FAT32 cards.** The watch used to trust the card's stored free-space hint (FSINFO), which a phone, camera or another OS can leave stale: an 8 GB card with 6 GB free showed `SD 0.1/7.4 GB free`. The watch now counts the free clusters itself after mounting, reading the FAT 32 sectors at a time (about 1.3 MB/s: 0.8 s for a 1 MB FAT, about 6 s worst case for an 8 GB card with 4 KB clusters). Meanwhile the screen shows *Checking SD card...* and START waits.
@@ -70,6 +75,13 @@ After flashing, set the wrist in SETTINGS.
 USB console commands: `help status start stop mark side L|R pid N gain DB time YYYY-MM-DD HH:MM:SS ls get reboot`.
 Developer only: `bench` (next START records to /dev/null, a timing test), `devstore` (mount the 27 MB internal flash as storage until reboot), `devexfat` (re-format that storage as exFAT to test the exFAT path), `rm`, and `wipe_test`.
 
+## Verified on 2026-12-12 (v1.1.2, watch 1, same real SD card)
+- Card still in SPI mode from 1.1.1: SD mode got no answer (`0x107`) and the SPI fallback mounted it. 30 s recording: IMU 3,001/3,001, 0 late, 0 fails, audio 30.000 s, 0 zero-filled; `check_session.py` RESULT OK.
+- Card pulled out with the watch on: noticed at the next check (NO SD CARD). Pushed back in: mounted in **SD mode 1-bit at 20 MHz** within about 8 s. Free-space count 566–623 ms (780 ms in SPI mode).
+- 69 s recording in SD mode: IMU 6,929/6,929, 0 late, 0 fails; audio 69.300 s, 0 zero-filled; `check_session.py` RESULT OK (100.000 Hz, 100 % coverage, audio clock +17 ppm); `meta.json` `"sd_bus": "sd1bit"`. Files pulled over USB with CRC OK.
+- Restart while idle and restart during the free-space count: both remounted in SD mode on the first try.
+- **Not verified here:** the 128 GB card itself (not available), and exFAT on a real card.
+
 ## Verified on 2026-12-12 (v1.1.1, watch 1, real SD card)
 - Card: 64 GB SDHC/XC whose first partition is a 509 MB FAT32 volume (the watch uses the first partition). Mounted at 20 MHz SPI, also when inserted while the watch was on.
 - Free space: the new count (780 ms for a 1019 KB FAT, 261,115 clusters of 2 KB) agrees with FatFs's own one-sector-at-a-time count (1,976 ms) and with the card's FSINFO: 432 MB free.
@@ -89,7 +101,7 @@ Developer only: `bench` (next START records to /dev/null, a timing test), `devst
 - The sync script recovered a synthetic 7.3000 s / 80 ppm offset as 7.3002 s / 77.4 ppm.
 - Whisper extracted "Sync now", "Typing start … Stop" from a real recording.
 - In TEST mode, writes to internal flash stall the CPU, so IMU read times jitter up to about 40 ms. This doesn't happen with an SD card.
-- v1.0.0 on two more watches: one card mounted over SPI (pins confirmed). The other showed no card, most likely exFAT (fixed in 1.1.0).
-- **Still to verify:** battery life, a full-length (1 h+) recording on SD, and an L+R pair.
+- v1.0.0 on two more watches: one card mounted over SPI (pins confirmed). The other (a 128 GB card) showed no card, also on 1.1.0 and 1.1.1, so not an exFAT problem: the card did not get through start-up in SPI mode (NO SD CARD, not "not readable"). 1.1.2 tries native SD mode first.
+- **Still to verify:** battery life, a full-length (1 h+) recording on SD, an L+R pair, and a 128 GB / exFAT card in SD mode.
 
 The original firmware of watch 1 is backed up locally in `backup_watch1/` (not in git; see `RESTORE.txt` there).
