@@ -121,7 +121,7 @@ void app_main(void)
     gpio_config(&io);
 
     ESP_LOGI(TAG, "%s %s ready. side=%c P%03d storage=%s", FW_NAME, FW_VERSION, g_set.side, g_set.participant,
-             storage_root() ? (storage_is_sd() ? "SD" : "INTERNAL DEV") : "NONE");
+             storage_is_sd() ? (storage_root() ? "SD" : "SD (counting free space)") : storage_root() ? "INTERNAL DEV" : "NONE");
 
     int64_t last_ui = 0, last_check = 0, last_print = 0;
     bool btn_prev = true;

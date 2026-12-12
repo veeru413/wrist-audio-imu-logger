@@ -94,12 +94,14 @@ static void print_status(void)
     char t[32], mac[16];
     board_time_str(t, sizeof(t), "%Y-%m-%d %H:%M:%S");
     board_mac_str(mac, sizeof(mac));
-    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s fs=%s free_mb=%lu total_mb=%lu rtc=%s mac=%s bat=%d%% %dmV usb=%d "
+    printf("STATUS fw=%s side=%c pid=P%03d gain=%.1f storage=%s fs=%s free_mb=%lu total_mb=%lu sd_err=0x%x scan_ms=%lu "
+           "rtc=%s mac=%s bat=%d%% %dmV usb=%d "
            "imu_ok=%d imu_hz=%.2f acc=[%.3f %.3f %.3f] audio_ok=%d mic_peak=%.3f recording=%d session=%s "
            "imu_rows=%lu imu_fail=%lu imu_late=%lu audio_s=%.2f audio_zero=%llu clip=%lu\n",
            FW_VERSION, g_set.side, g_set.participant, g_set.gain_db, storage_state() == SD_STATE_OK ? "sd" : storage_state() == SD_STATE_DEV ? "internal_dev"
            : storage_state() == SD_STATE_UNREADABLE ? "sd_unreadable" : storage_state() == SD_STATE_NONE ? "no_sd" : "checking",
-           storage_fs_type(), (unsigned long)fr, (unsigned long)tot, t, mac, b.percent, b.mv, b.usb, g.imu_ok, g.imu_hz, g.acc_g[0], g.acc_g[1], g.acc_g[2],
+           storage_fs_type(), (unsigned long)fr, (unsigned long)tot, (unsigned)storage_sd_err(),
+           (unsigned long)storage_scan_ms(), t, mac, b.percent, b.mv, b.usb, g.imu_ok, g.imu_hz, g.acc_g[0], g.acc_g[1], g.acc_g[2],
            g.audio_ok, g.audio_peak, g.recording, g.recording ? g.session_name : "-", (unsigned long)g.imu_rows,
            (unsigned long)g.imu_fail, (unsigned long)g.imu_late, g.audio_samples / (double)AUDIO_HZ,
            (unsigned long long)g.audio_dropped, (unsigned long)g.audio_clip_chunks);

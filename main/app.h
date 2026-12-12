@@ -16,7 +16,7 @@
 #include "esp_err.h"
 
 #define FW_NAME     "AudioIMU_Logger"
-#define FW_VERSION  "1.1.0"
+#define FW_VERSION  "1.1.1"
 
 // ---- stream parameters -------------------------------------------------------------
 #define IMU_HZ              100
@@ -124,8 +124,8 @@ esp_err_t audio_set_gain(float gain_db);
 
 // ---- storage -----------------------------------------------------------------------
 typedef enum {
-    SD_STATE_CHECKING = 0,   // boot, not tried yet
-    SD_STATE_OK,             // card mounted at /sdcard
+    SD_STATE_CHECKING = 0,   // boot not tried yet, or card mounted and its free space is being counted
+    SD_STATE_OK,             // card mounted at /sdcard and ready
     SD_STATE_NONE,           // no card answered (not inserted / not seated)
     SD_STATE_UNREADABLE,     // card answered but has no FAT32/exFAT file system
     SD_STATE_DEV,            // developer internal-flash storage (USB console "devstore")
@@ -134,6 +134,8 @@ typedef enum {
 esp_err_t   storage_init(void);           // mounts the SD card; retries in the background
 sd_state_t  storage_state(void);
 const char *storage_fs_type(void);        // "FAT32", "exFAT", ...
+esp_err_t   storage_sd_err(void);         // last SD mount result (shown in SETTINGS when there is no card)
+uint32_t    storage_scan_ms(void);        // time the last free-space count took
 void        storage_sd_lost(void);        // unmount after a failure; background task remounts
 esp_err_t   storage_use_internal(void);   // dev only
 esp_err_t   storage_dev_format_exfat(void); // dev only (tests the exFAT code path)

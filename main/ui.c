@@ -152,10 +152,17 @@ static void refresh_settings_view(void)
     char mac[16], t[32], info[160], card[48];
     uint32_t fr = 0, tot = 0;
     storage_free_mb(&fr, &tot);
-    if (storage_state() == SD_STATE_OK)
+    switch (storage_state()) {
+    case SD_STATE_OK:
         snprintf(card, sizeof(card), "SD %s %.1f GB, %.1f GB free", storage_fs_type(), tot / 1024.0, fr / 1024.0);
-    else
-        snprintf(card, sizeof(card), "%s", storage_state() == SD_STATE_DEV ? "DEV internal storage" : "no usable SD card");
+        break;
+    case SD_STATE_DEV: snprintf(card, sizeof(card), "DEV internal storage"); break;
+    case SD_STATE_CHECKING: snprintf(card, sizeof(card), "SD card: checking..."); break;
+    case SD_STATE_UNREADABLE: snprintf(card, sizeof(card), "SD card: no FAT32/exFAT"); break;
+    default:   // the code tells the developer why (0x107 = card did not answer)
+        snprintf(card, sizeof(card), "no SD card (code 0x%x)", (unsigned)storage_sd_err());
+        break;
+    }
     board_mac_str(mac, sizeof(mac));
     board_time_str(t, sizeof(t), "%Y-%m-%d %H:%M");
     snprintf(info, sizeof(info), "fw %s  |  id %s\nclock %s\n%s", FW_VERSION, mac + 6, t, card);

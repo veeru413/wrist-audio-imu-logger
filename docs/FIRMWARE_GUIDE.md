@@ -1,6 +1,6 @@
 # AudioIMU_Logger: How the Watch Software Works
 
-Firmware **1.1.0** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
+Firmware **1.1.1** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
 Part A is for the person **using** the watch. Part B is for whoever **maintains** the code.
 
 - The step-by-step data-collection procedure for experimenters is shared separately with the team.
@@ -57,11 +57,11 @@ Each watch records **on its own**, with no phone and no Bluetooth. Audio and IMU
 | **LEFT / RIGHT** | Sets which wrist this watch is worn on. The side goes into every file name (`_L` / `_R`). START refuses to begin until a side is set. |
 | **Participant – / +** | Corrects the participant number (1–999). Use it if the two watches don't match. |
 | **Mic gain – / +** | Microphone gain in 3 dB steps (0–36 dB). The default is 30 dB. Lower it if the level bar turns red on normal speech. |
-| Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space |
+| Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space. Without a card it shows the reason, e.g. `no SD card (code 0x107)`: send a photo of it to the developer. |
 | **SCREEN AUTO-DIM / ALWAYS ON** | Tap to switch. AUTO-DIM (default) lowers brightness to 35 % when untouched; ALWAYS ON never dims. |
 | **DONE** | Back to home |
 
-Settings are kept in the watch's NVS memory, so they survive power-off and reflashing the same firmware.
+Settings are kept in the watch's NVS memory, so they survive power-off and `pio` uploads. Flashing the merged release `.bin` (address 0x0) erases them: set the wrist, participant, gain and screen mode again afterwards.
 
 ## A3. Buttons and screen behaviour
 
@@ -85,7 +85,7 @@ To tell the side buttons apart: during a recording, a short press that makes **M
 
   | Warning line | Meaning / what to do |
   |---|---|
-  | *Checking SD card...* | First seconds after switch-on |
+  | *Checking SD card...* | After switch-on or inserting a card, while the watch counts the card's free space: about 1 s, up to about 6 s on a large FAT32 card. START waits until it is done. |
   | **NO SD CARD - insert a card** | No card answered. Insert or reseat it; it is detected within about 3 s, no restart needed. |
   | **SD CARD NOT READABLE** | The card answered but isn't FAT32/exFAT (e.g. NTFS or damaged). Copy its files off on a laptop and format it as FAT32 or exFAT. |
   | **SD CARD FULL - copy data off** | Less than 100 MB free: START is blocked |
@@ -175,7 +175,7 @@ python tools/watch_cli.py COM7 pull OUT_DIR      # download sessions from the de
 | Command | What it does |
 |---|---|
 | `help` | List commands |
-| `status` | Firmware, side, participant, gain, storage, free MB, clock, battery, IMU Hz and live acceleration, mic peak, recording counters |
+| `status` | Firmware, side, participant, gain, storage, free MB, last SD error (`sd_err`), free-space count time (`scan_ms`), clock, battery, IMU Hz and live acceleration, mic peak, recording counters |
 | `start` / `stop` | Same as the screen buttons |
 | `mark [text]` | Adds a mark event while recording |
 | `side L` / `side R` | Sets the wrist (not while recording) |
@@ -301,10 +301,13 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### storage.c
 | Function | What it does |
 |---|---|
-| `storage_init()` | Mounts the SD card over SPI3 (MOSI 1, SCK 2, MISO 3, CS 17) via `try_sd()`, tries twice, and starts `sd_watch_task`. There is no internal fallback. |
+| `storage_init()` | Mounts the SD card over SPI3 (MOSI 1, SCK 2, MISO 3, CS 17) via `try_sd()`, tries twice, and starts `sd_watch_task`, which counts the free space. There is no internal fallback. |
+| `sd_flush_bus()` | Before every mount: ends any transfer the card was left in by a restart (stop token 0xFD, 600 idle bytes, CMD12, wait for not-busy), bit-banged on the free SD pins. An idle card ignores it; it cannot write data. |
 | `mount_sd(quiet)` | Tries 20 → 10 → 4 MHz SPI. It stops early on `ESP_FAIL` (card answered, no FAT32/exFAT). Never formats a card. In quiet mode (background) it makes one attempt per call, rotating the clock, and mutes driver logs. |
-| `try_sd()` / `on_mounted()` | Mounts, detects the file system (`FAT32`/`exFAT`), creates `BIWATCH/`, reads free/total space, and sets `storage_state()` |
-| `sd_watch_task()` | Core 1, priority 1. Every 3 s, while not recording and with no usable card, it calls `try_sd(quiet)` (about 27 ms when no card is in) |
+| `try_sd()` | Mounts and remembers the result (`storage_sd_err()`). On success the state is `CHECKING` until the free space is counted. |
+| `count_free_and_type()` / `fast_fat32_count()` | Runs in `sd_watch_task`. Counts free clusters instead of trusting the FAT32 FSINFO hint (`FF_FS_NOFSINFO 1`). For FAT32 it reads the FAT 32 sectors at a time (about 1.3 MB/s) and hands the count to FatFs; exFAT and FAT16 use FatFs's own count. |
+| `finish_sd_mount()` / `on_mounted()` | Creates `BIWATCH/`, reads free/total space, logs card name, size, SPI speed and count time, and sets the state to `OK` |
+| `sd_watch_task()` | Core 1, priority 1. Finishes a new mount (free-space count) right away; otherwise, every 3 s while not recording and with no card, it calls `try_sd(quiet)` (a few tens of ms when no card is in) |
 | `storage_sd_lost()` | After a failed START or a write error: unmounts so the background task can remount the card |
 | `storage_state()` | `CHECKING`, `OK`, `NONE`, `UNREADABLE` or `DEV`. Drives the home-screen warning and the START button. |
 | `storage_use_internal()` / `storage_dev_format_exfat()` | Developer only (`devstore`, `devexfat`) |
@@ -363,7 +366,8 @@ Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor in
 
 ## B7. Known limits
 
-- **A full recording on a real SD card is still to be verified.** The SPI pins are confirmed (a card mounted on another watch), and the exFAT path was tested on internal flash.
+- **Only the first partition of a card is used.** A card with several partitions (e.g. a Raspberry Pi card) records into its first FAT32/exFAT partition.
+- **Tested on SD:** a 90 s recording on a real card (FAT32) was complete (0 late, 0 gaps). Long (1 h+) recordings and an L+R pair are still to be verified on SD.
 - **Dev storage only:** internal-flash writes pause the CPU, so IMU read times can be up to about 40 ms late. The rows are still complete and honestly time-stamped. With nothing writing (`bench`), there were 0 late reads in 3,125.
 - **Card removal at idle is noticed only at the next START** (START fails, then the card is remounted automatically).
 - **No on-watch speech recognition:** labels come from Whisper offline. On-watch keyword spotting was deliberately left out.

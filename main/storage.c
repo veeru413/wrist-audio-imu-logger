@@ -20,11 +20,13 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
+#include "diskio.h"
 #include "diskio_sdmmc.h"
 #include "diskio_wl.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
+#include "driver/gpio.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_heap_caps.h"
@@ -46,6 +48,10 @@ static const char *volatile s_root = NULL;
 static volatile sd_state_t s_state = SD_STATE_CHECKING;
 static char s_fs_type[8] = "-";
 static uint32_t s_mount_khz;
+static volatile esp_err_t s_sd_err = ESP_OK;   // last mount result
+static volatile bool s_need_scan;              // card mounted, free space not counted yet
+static uint32_t s_scan_ms;
+static TaskHandle_t s_watch;
 static sdmmc_card_t *s_card;
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
 static volatile uint32_t s_free_mb, s_total_mb;
@@ -90,6 +96,67 @@ const char *storage_root(void) { return s_root; }
 
 sd_state_t storage_state(void) { return s_state; }
 const char *storage_fs_type(void) { return s_fs_type; }
+esp_err_t storage_sd_err(void) { return s_sd_err; }
+uint32_t storage_scan_ms(void) { return s_scan_ms; }
+
+// ---- SD bus flush --------------------------------------------------------------------
+// If the watch restarts in the middle of an SD transfer (crash, watchdog, flashing), the card stays
+// in that transfer and ignores the start-up commands: the watch shows NO SD CARD until the card loses
+// power. Before mounting, end any such transfer by hand on the (still free) SD pins:
+//   stop token 0xFD   -> ends a multi-block write (a half-received block fails its CRC: not written)
+//   600 idle bytes    -> lets a single-block read run out
+//   CMD12             -> ends a multi-block read
+// An idle card ignores all of this. Nothing can be written: a write needs a start token + valid CRC.
+static uint8_t bb_byte(uint8_t out)
+{
+    uint8_t in = 0;
+    for (int i = 7; i >= 0; i--) {
+        gpio_set_level(PIN_SD_MOSI, (out >> i) & 1);
+        gpio_set_level(PIN_SD_SCK, 1);
+        in = (uint8_t)((in << 1) | gpio_get_level(PIN_SD_MISO));
+        gpio_set_level(PIN_SD_SCK, 0);
+    }
+    return in;
+}
+
+static int bb_wait_idle(int max_ms)   // clock until the card releases MISO (busy = low)
+{
+    int busy = 0, ff = 0;
+    int64_t t0 = esp_timer_get_time();
+    while (ff < 16 && esp_timer_get_time() - t0 < max_ms * 1000LL) {
+        if (bb_byte(0xFF) == 0xFF) ff++;
+        else { ff = 0; busy++; }
+    }
+    return busy;
+}
+
+static int sd_flush_bus(void)
+{
+    gpio_config_t o = {.pin_bit_mask = (1ULL << PIN_SD_CS) | (1ULL << PIN_SD_SCK) | (1ULL << PIN_SD_MOSI),
+                       .mode = GPIO_MODE_OUTPUT};
+    gpio_config(&o);
+    gpio_config_t in = {.pin_bit_mask = 1ULL << PIN_SD_MISO, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+    gpio_config(&in);
+    gpio_set_level(PIN_SD_SCK, 0);
+    gpio_set_level(PIN_SD_MOSI, 1);
+    gpio_set_level(PIN_SD_CS, 0);
+    int active = 0;
+    bb_byte(0xFD);
+    for (int n = 0; n < 600; n++)
+        if (bb_byte(0xFF) != 0xFF) active++;
+    bb_byte(0xFD);
+    active += bb_wait_idle(300);
+    static const uint8_t cmd12[6] = {0x4C, 0, 0, 0, 0, 0x61};
+    for (int n = 0; n < 6; n++) bb_byte(cmd12[n]);
+    bb_wait_idle(300);            // (an idle card answers "illegal command" here: not counted)
+    gpio_set_level(PIN_SD_CS, 1);
+    for (int n = 0; n < 10; n++) bb_byte(0xFF);
+    gpio_reset_pin(PIN_SD_CS);
+    gpio_reset_pin(PIN_SD_SCK);
+    gpio_reset_pin(PIN_SD_MOSI);
+    gpio_reset_pin(PIN_SD_MISO);
+    return active;
+}
 
 static esp_err_t mount_sd_at(int khz)
 {
@@ -123,6 +190,12 @@ static esp_err_t mount_sd(bool quiet)
         if (quiet) esp_log_level_set(tags[i], ESP_LOG_NONE);   // background retry: keep the console clean
     }
     esp_err_t e = ESP_FAIL;
+    esp_log_level_t glv = esp_log_level_get("gpio");
+    if (!quiet) esp_log_level_set("gpio", ESP_LOG_WARN);   // pin set-up lines are noise here
+    int stuck = sd_flush_bus();
+    if (!quiet) esp_log_level_set("gpio", glv);
+    // an idle card answers the flush bytes with a few status bytes; a stuck transfer gives hundreds
+    if (stuck > 8) ESP_LOGW(TAG, "SD card was still in a transfer (%d bytes) - flushed", stuck);
     static unsigned rot;   // background retries: one attempt each, rotating 20 -> 10 -> 4 MHz
     for (int i = 0; i < 3; i++) {
         int k = quiet ? (int)(rot++ % 3) : i;
@@ -135,17 +208,68 @@ static esp_err_t mount_sd(bool quiet)
     return e;
 }
 
-static void detect_fs_type(void)
+#if FF_MAX_SS != FF_MIN_SS
+#define FS_SS(fs) ((fs)->ssize)
+#else
+#define FS_SS(fs) FF_MAX_SS
+#endif
+
+// FatFs counts free FAT32 clusters one sector at a time (~2 ms per sector over SPI: 15-30 s for an
+// 8 GB card). Read the FAT 32 sectors at a time instead (read-only) and give FatFs the result.
+static bool fast_fat32_count(FATFS *fs)
+{
+    const UINT ss = FS_SS(fs), chunk = 32;
+    uint8_t *buf = heap_caps_malloc(chunk * ss, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buf) return false;
+    DWORD left = fs->n_fatent, nfree = 0;   // entries 0 and 1 are reserved (never 0), as in f_getfree
+    LBA_t sect = fs->fatbase;
+    bool ok = true;
+    while (left) {
+        DWORD ents = left < chunk * ss / 4 ? left : chunk * ss / 4;
+        UINT nsec = (ents * 4 + ss - 1) / ss;
+        if (disk_read(fs->pdrv, buf, sect, nsec) != RES_OK) { ok = false; break; }
+        const uint32_t *p = (const uint32_t *)buf;
+        for (DWORD i = 0; i < ents; i++)
+            if ((p[i] & 0x0FFFFFFF) == 0) nfree++;
+        left -= ents;
+        sect += nsec;
+    }
+    free(buf);
+    if (!ok) return false;
+    fs->free_clst = nfree;
+    fs->fsi_flag |= 1;   // FatFs also writes the corrected count to the card's FSINFO at its next sync
+    ESP_LOGI(TAG, "FAT32: %lu clusters of %u KB, FAT %lu KB read", (unsigned long)(fs->n_fatent - 2),
+             (unsigned)(fs->csize * ss / 1024), (unsigned long)(fs->n_fatent * 4 / 1024));
+    return true;
+}
+
+// The first f_getfree after mounting counts the free space (FF_FS_NOFSINFO=1 in components/fatfs; the
+// FSINFO hint can be stale). Runs in sd_watch_task while the screen says "Checking SD card...".
+static bool count_free_and_type(void)
 {
     FATFS *fs = NULL;
     DWORD fre = 0;
     char drv[3] = {(char)('0' + ff_diskio_get_pdrv_card(s_card)), ':', 0};
     strcpy(s_fs_type, "?");
-    if (f_getfree(drv, &fre, &fs) == FR_OK && fs) {
-        const char *t = fs->fs_type == FS_EXFAT ? "exFAT" : fs->fs_type == FS_FAT32 ? "FAT32"
-                      : fs->fs_type == FS_FAT16 ? "FAT16" : "FAT12";
-        strcpy(s_fs_type, t);
+    int64_t t0 = esp_timer_get_time();
+    FF_DIR d;
+    if (f_opendir(&d, drv) == FR_OK) {        // gets the volume without counting
+        fs = d.obj.fs;
+        f_closedir(&d);
+        if (fs && fs->fs_type == FS_FAT32 && !fast_fat32_count(fs))
+            ESP_LOGW(TAG, "fast FAT32 count failed - using the slow one");
     }
+    fs = NULL;
+    FRESULT r = f_getfree(drv, &fre, &fs);
+    s_scan_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    if (r != FR_OK || !fs) {
+        ESP_LOGE(TAG, "SD free-space count failed (FatFs error %d)", r);
+        return false;
+    }
+    const char *t = fs->fs_type == FS_EXFAT ? "exFAT" : fs->fs_type == FS_FAT32 ? "FAT32"
+                  : fs->fs_type == FS_FAT16 ? "FAT16" : "FAT12";
+    strcpy(s_fs_type, t);
+    return true;
 }
 
 static void on_mounted(const char *root, bool sd, sd_state_t st)
@@ -157,35 +281,59 @@ static void on_mounted(const char *root, bool sd, sd_state_t st)
     s_root = root;
     refresh_free();
     s_state = st;
-    char spd[24] = "";
-    if (sd) snprintf(spd, sizeof(spd), ", SPI %lu kHz", (unsigned long)s_mount_khz);
+    char spd[96] = "";
+    if (sd && s_card)
+        snprintf(spd, sizeof(spd), ", SPI %lu kHz, card %s %s %llu MB, free space counted in %lu ms",
+                 (unsigned long)s_mount_khz, s_card->cid.name, (s_card->ocr & SD_OCR_SDHC_CAP) ? "SDHC/XC" : "SDSC",
+                 (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size >> 20, (unsigned long)s_scan_ms);
     ESP_LOGI(TAG, "%s mounted at %s (%s%s): %lu MB free of %lu MB", sd ? "SD card" : "Internal DEV storage", root,
              s_fs_type, spd, (unsigned long)s_free_mb, (unsigned long)s_total_mb);
+}
+
+static void sd_unmount(void)
+{
+    s_root = NULL;
+    esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
+    spi_bus_free(SPI3_HOST);
+    s_card = NULL;
+    s_sd = false;
+    s_need_scan = false;
+    s_free_mb = s_total_mb = 0;
 }
 
 static bool try_sd(bool quiet)
 {
     esp_err_t e = mount_sd(quiet);
+    s_sd_err = e;
     if (e == ESP_OK) {
         if (!quiet) sdmmc_card_print_info(stdout, s_card);
-        detect_fs_type();
-        on_mounted("/sdcard", true, SD_STATE_OK);
+        s_sd = true;                 // mounted; ready once sd_watch_task has counted the free space
+        s_state = SD_STATE_CHECKING;
+        s_need_scan = true;
+        if (s_watch) xTaskNotifyGive(s_watch);
         return true;
     }
     s_state = (e == ESP_FAIL) ? SD_STATE_UNREADABLE : SD_STATE_NONE;
     return false;
 }
 
+static void finish_sd_mount(void)
+{
+    if (!count_free_and_type()) {     // card failed during the count: drop it, retry later
+        sd_unmount();
+        s_sd_err = ESP_ERR_INVALID_RESPONSE;
+        s_state = SD_STATE_NONE;
+        return;
+    }
+    s_need_scan = false;
+    on_mounted("/sdcard", true, SD_STATE_OK);
+}
+
 // Card was removed or failed: forget it; the background task mounts it again when it is back.
 void storage_sd_lost(void)
 {
     if (!s_sd || !s_root || g.recording) return;
-    s_root = NULL;
-    esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
-    spi_bus_free(SPI3_HOST);
-    s_card = NULL;
-    s_sd = false;
-    s_free_mb = s_total_mb = 0;
+    sd_unmount();
     s_state = SD_STATE_NONE;
     ESP_LOGW(TAG, "SD card lost -> unmounted, waiting for a card");
 }
@@ -193,8 +341,12 @@ void storage_sd_lost(void)
 static void sd_watch_task(void *arg)
 {
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(3000));
-        if (!s_root && !g.recording) {
+        if (s_need_scan && !g.recording) {
+            finish_sd_mount();
+            continue;
+        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
+        if (!s_sd && !s_root && !g.recording) {
             int64_t t0 = esp_timer_get_time();
             bool ok = try_sd(true);
             ESP_LOGD(TAG, "SD retry %s (%lld ms)", ok ? "OK" : "no card", (esp_timer_get_time() - t0) / 1000);
@@ -210,18 +362,18 @@ esp_err_t storage_init(void)
         vTaskDelay(pdMS_TO_TICKS(300));   // some cards need a moment after power-up
         try_sd(false);
     }
-    if (!s_root)
-        ESP_LOGW(TAG, "%s (%lld ms) - recording disabled until a card is inserted",
+    if (!s_sd)
+        ESP_LOGW(TAG, "%s (%s, %lld ms) - recording disabled until a card is inserted",
                  s_state == SD_STATE_UNREADABLE ? "SD card found but it has no FAT32/exFAT file system" : "No SD card",
-                 (esp_timer_get_time() - t0) / 1000);
-    xTaskCreatePinnedToCore(sd_watch_task, "sdwatch", 4096, NULL, 1, NULL, 1);
-    return s_root ? ESP_OK : ESP_ERR_NOT_FOUND;
+                 esp_err_to_name(s_sd_err), (esp_timer_get_time() - t0) / 1000);
+    xTaskCreatePinnedToCore(sd_watch_task, "sdwatch", 4096, NULL, 1, &s_watch, 1);
+    return s_sd ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 // Developer use only (USB console "devstore"): record to the 27 MB internal flash partition.
 esp_err_t storage_use_internal(void)
 {
-    if (s_root || g.recording) return ESP_ERR_INVALID_STATE;
+    if (s_root || s_sd || g.recording) return ESP_ERR_INVALID_STATE;
     esp_vfs_fat_mount_config_t mc = {.format_if_mount_failed = true, .max_files = 8,
                                      .allocation_unit_size = CONFIG_WL_SECTOR_SIZE};
     esp_err_t e = esp_vfs_fat_spiflash_mount_rw_wl("/data", "storage", &mc, &s_wl);
