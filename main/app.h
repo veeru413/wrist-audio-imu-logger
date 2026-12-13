@@ -16,7 +16,7 @@
 #include "esp_err.h"
 
 #define FW_NAME     "AudioIMU_Logger"
-#define FW_VERSION  "1.1.2"
+#define FW_VERSION  "1.1.3"
 
 // ---- stream parameters -------------------------------------------------------------
 #define IMU_HZ              100
@@ -29,7 +29,7 @@
 
 #define AUDIO_HZ            16000
 #define AUDIO_CHUNK_FRAMES  320     // 20 ms
-#define AUDIO_DEFAULT_GAIN  30.0f   // dB (ES7210 PGA)
+#define AUDIO_DEFAULT_GAIN  36.0f   // dB (ES7210 PGA; speech at ~1 m peaks near -10 dBFS)
 
 #define AUDIO_RB_BYTES      (2 * 1024 * 1024)   // ~65 s of audio in PSRAM
 #define IMU_RB_BYTES        (256 * 1024)        // ~60 s of IMU rows in PSRAM
@@ -37,7 +37,9 @@
 
 #define MIN_FREE_MB_START   100
 #define MIN_FREE_MB_STOP    20
-#define LOW_BATT_STOP_MV    3400    // stop cleanly before the battery dies
+#define LOW_BATT_STOP_MV    3400    // stop cleanly before the battery dies (2 readings in a row)
+#define LOW_BATT_START_MV   3450    // refuse START below this (on battery, not USB)
+#define BATT_WARN_MV        3600    // home screen: "charge soon" below this
 
 // ---- data records ------------------------------------------------------------------
 typedef struct {
@@ -90,6 +92,8 @@ typedef struct {
     char              session_name[32];   // e.g. P003_S02_L
     char              session_dir[128];
     char              last_saved[96];     // shown on screen after a stop
+    char              notice[160];        // pop-up for the screen (START refused, recording stopped)
+    volatile bool     notice_pending;
 } app_t;
 
 extern app_t g;
@@ -109,6 +113,8 @@ void settings_save(void);
 typedef struct { int percent; int mv; bool charging; bool usb; } batt_t;
 esp_err_t board_init(void);               // I2C bus + PMU + RTC
 esp_err_t board_battery(batt_t *out);
+bool      board_battery_low(int limit_mv, batt_t *out); // on battery (not USB) and below limit_mv
+void      board_battery_simulate(int mv);   // test only (console "simbatt"): 0 = real readings
 bool      board_rtc_get(struct tm *t);    // false if not readable
 bool      board_rtc_valid(void);          // year >= 2025
 esp_err_t board_rtc_set(const struct tm *t);
@@ -154,6 +160,7 @@ void        storage_session_stop(stop_reason_t why);
 void app_event(ev_type_t type, const char *detail);
 void app_command(cmd_t c);
 const char *stop_reason_str(stop_reason_t r);
+void app_notice(const char *msg);         // show a pop-up on the screen (any task)
 
 // ---- UI / console ------------------------------------------------------------------
 esp_err_t ui_init(void);

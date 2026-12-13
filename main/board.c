@@ -14,6 +14,7 @@ static const char *TAG = "BOARD";
 #define ADDR_PCF85063 0x51
 
 static i2c_master_dev_handle_t s_pmu, s_rtc;
+static volatile int s_sim_mv;   // >0: simulated battery voltage (test only)
 
 static esp_err_t rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *buf, size_t n)
 {
@@ -68,8 +69,22 @@ esp_err_t board_battery(batt_t *o)
     o->charging = ((st2 >> 5) & 0x03) == 0x01;
     o->percent = bat ? soc : -1;
     o->mv = bat ? ((((int)(v[0] & 0x3F)) << 8) | v[1]) : 0;
+    if (s_sim_mv > 0) {           // console "simbatt": pretend to run on a battery at s_sim_mv
+        o->mv = s_sim_mv;
+        o->usb = o->charging = false;
+        if (o->percent < 0) o->percent = 0;
+    }
     return ESP_OK;
 }
+
+bool board_battery_low(int limit_mv, batt_t *out)
+{
+    batt_t t;
+    if (!out) out = &t;
+    return board_battery(out) == ESP_OK && out->percent >= 0 && !out->usb && out->mv > 0 && out->mv < limit_mv;
+}
+
+void board_battery_simulate(int mv) { s_sim_mv = mv; }
 
 static uint8_t bcd2dec(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
 static uint8_t dec2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }

@@ -346,7 +346,7 @@ static void build_settings(lv_obj_t *scr)
     button(p_set, "+", &lv_font_montserrat_40, 80, 60, C_PANEL, LV_ALIGN_TOP_MID, 130, 206, on_set, (void *)4, NULL);
     label(p_set, &lv_font_montserrat_20, C_DIM, 280, "Mic gain");
     button(p_set, "-", &lv_font_montserrat_40, 80, 56, C_PANEL, LV_ALIGN_TOP_MID, -130, 304, on_set, (void *)5, NULL);
-    l_set_gain = label(p_set, &lv_font_montserrat_28, C_TEXT, 316, "30 dB");
+    l_set_gain = label(p_set, &lv_font_montserrat_28, C_TEXT, 316, "36 dB");
     button(p_set, "+", &lv_font_montserrat_40, 80, 56, C_PANEL, LV_ALIGN_TOP_MID, 130, 304, on_set, (void *)6, NULL);
     l_info = label(p_set, &lv_font_montserrat_14, C_DIM, 366, "");
     button(p_set, "", &lv_font_montserrat_20, 168, 66, C_PANEL, LV_ALIGN_TOP_MID, -88, 424, on_set, (void *)7,
@@ -409,7 +409,7 @@ static void fmt_space(char *b, size_t n)
 void ui_update(void)
 {
     static batt_t bat = {.percent = -1};
-    static int64_t last_bat = 0;
+    static int64_t last_bat = -10000000;   // read at the first call
     int64_t now = esp_timer_get_time();
     if (now - last_bat > 5000000) {
         board_battery(&bat);
@@ -431,6 +431,13 @@ void ui_update(void)
     }
 
     if (!rec) {
+        if (g.notice_pending) {            // START refused or recording stopped by the watch: say why
+            g.notice_pending = false;
+            show(p_set, false);
+            show(p_confirm, false);
+            alert(g.notice);
+            lv_display_trigger_activity(NULL);   // wake a dimmed screen
+        }
         snprintf(b, sizeof(b), "%s   %s", bt, sp);
         lv_label_set_text(l_status, b);
         uint32_t fr = 0;
@@ -439,7 +446,9 @@ void ui_update(void)
         const char *warn = NULL;
         uint32_t wcol = C_RED;
         bool can_start = false;
-        if (st == SD_STATE_CHECKING) { warn = "Checking SD card..."; wcol = C_DIM; }
+        bool on_batt = bat.percent >= 0 && !bat.usb && bat.mv > 0;
+        if (on_batt && bat.mv < LOW_BATT_START_MV) warn = "BATTERY LOW - charge the watch";
+        else if (st == SD_STATE_CHECKING) { warn = "Checking SD card..."; wcol = C_DIM; }
         else if (st == SD_STATE_NONE) warn = "NO SD CARD - insert a card";
         else if (st == SD_STATE_UNREADABLE) warn = "SD CARD NOT READABLE";
         else if (st == SD_STATE_DEV) { warn = "DEV STORAGE - not for data"; wcol = C_AMBER; can_start = true; }
@@ -447,6 +456,7 @@ void ui_update(void)
         else {
             can_start = true;
             if (fr < 2048) { warn = "SD card almost full"; wcol = C_AMBER; }
+            else if (on_batt && bat.mv < BATT_WARN_MV) { warn = "Battery low - charge soon"; wcol = C_AMBER; }
         }
         show(l_warn, warn != NULL);
         if (warn) {
@@ -468,8 +478,11 @@ void ui_update(void)
         if (storage_root()) snprintf(b, sizeof(b), "Next recording: session S%02d", next_s);
         else snprintf(b, sizeof(b), "Recording needs an SD card");
         lv_label_set_text(l_next, b);
-        if (g.last_saved[0]) lv_label_set_text(l_saved, g.last_saved);
-        else {
+        if (g.last_saved[0]) {
+            lv_label_set_text(l_saved, g.last_saved);
+            bool ok = !strncmp(g.last_saved, "Saved", 5) && !strstr(g.last_saved, "STOPPED") && !strstr(g.last_saved, "gaps");
+            lv_obj_set_style_text_color(l_saved, lv_color_hex(ok ? C_GREEN : C_AMBER), 0);
+        } else {
             char mac[16];
             board_mac_str(mac, sizeof(mac));
             snprintf(b, sizeof(b), "%s %s  |  id %s", FW_NAME, FW_VERSION, mac + 6);

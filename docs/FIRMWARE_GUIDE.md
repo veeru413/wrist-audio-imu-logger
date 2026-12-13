@@ -1,6 +1,6 @@
 # AudioIMU_Logger: How the Watch Software Works
 
-Firmware **1.1.2** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
+Firmware **1.1.3** for the Waveshare ESP32-S3-Touch-AMOLED-2.06 watch.
 Part A is for the person **using** the watch. Part B is for whoever **maintains** the code.
 
 - The step-by-step data-collection procedure for experimenters is shared separately with the team.
@@ -56,7 +56,7 @@ Each watch records **on its own**, with no phone and no Bluetooth. Audio and IMU
 |---|---|
 | **LEFT / RIGHT** | Sets which wrist this watch is worn on. The side goes into every file name (`_L` / `_R`). START refuses to begin until a side is set. |
 | **Participant – / +** | Corrects the participant number (1–999). Use it if the two watches don't match. |
-| **Mic gain – / +** | Microphone gain in 3 dB steps (0–36 dB). The default is 30 dB. Lower it if the level bar turns red on normal speech. |
+| **Mic gain – / +** | Microphone gain in 3 dB steps (0–36 dB). The default is 36 dB (30 dB before 1.1.3). Lower it only if the level bar turns red on normal speech; claps close to the wrist go red at any setting, which is fine. To listen to quiet recordings, use `tools/louder_copy.py` instead of raising the gain. |
 | Info line | Firmware version, watch id (last 6 MAC digits), watch clock, SD card file system, size and free space. Without a card it shows the reason as two codes, SD mode / SPI mode, e.g. `no SD card (code 107/107)` (107 = the card did not answer): send a photo of it to the developer. |
 | **SCREEN AUTO-DIM / ALWAYS ON** | Tap to switch. AUTO-DIM (default) lowers brightness to 35 % when untouched; ALWAYS ON never dims. |
 | **DONE** | Back to home |
@@ -67,7 +67,7 @@ Settings are kept in the watch's NVS memory, so they survive power-off and `pio`
 
 | Action | Result |
 |---|---|
-| Tap **START** | Creates the session folder and starts recording IMU + audio |
+| Tap **START** | Creates the session folder and starts recording IMU + audio. If it can't (no card, card full, wrist not set, battery too low), a pop-up says why. |
 | Hold **HOLD 2 s TO STOP** for 2 s | Stops, finishes the files and shows "Saved … OK" |
 | Tap **NEW PARTICIPANT → YES** | Participant number + 1. The next recording goes into a new `P###` folder as session S01. |
 | **BOOT** side button, short press while recording | Writes a `mark` event (time stamp) and flashes MARK on screen |
@@ -88,12 +88,14 @@ To tell the side buttons apart: during a recording, a short press that makes **M
   | *Checking SD card...* | After switch-on or inserting a card, while the watch counts the card's free space: about 1 s, up to about 6 s on a large FAT32 card. START waits until it is done. |
   | **NO SD CARD - insert a card** | No card answered. Insert or reseat it; it is detected within about 3 s, no restart needed. |
   | **SD CARD NOT READABLE** | The card answered but isn't FAT32/exFAT (e.g. NTFS or damaged). Copy its files off on a laptop and format it as FAT32 or exFAT. |
+  | **BATTERY LOW - charge the watch** | Below 3.45 V on battery (not on USB). START is refused with a pop-up; charge the watch first. |
   | **SD CARD FULL - copy data off** | Less than 100 MB free: START is blocked |
   | *SD card almost full* (amber) | Less than 2 GB free (about 14 h of recording left; one hour uses about 140 MB) |
+  | *Battery low - charge soon* (amber) | Below 3.6 V on battery. Recording still works; charge before a long session. |
   | *DEV STORAGE - not for data* (amber) | A developer mounted internal flash over USB (`devstore`); a reboot clears it |
   | *Restarted after crash / watchdog / low voltage* (bottom line) | The watch restarted by itself. Note the time on the session sheet and tell the developer. |
-- **Automatic stop**, with files saved properly, when:
-  - the battery falls below 3.4 V and the watch is not on USB power (`stop_reason: low_battery`),
+- **Automatic stop**, with files saved properly and a pop-up *RECORDING STOPPED* that says why (the *Saved …* line also names the reason, in amber), when:
+  - the battery is below 3.4 V at two checks in a row, 5 s apart, and the watch is not on USB power (`stop_reason: low_battery`),
   - free space falls below 20 MB (`storage_full`),
   - a card write fails, e.g. the card was removed (`storage_error`). The watch then forgets the card and mounts it again once it works.
 - **Crash safety.** Every 5 s the files are flushed to the card and the WAV header is updated. If power is lost, everything up to the last few seconds is kept and opens normally. `meta.json` then says `"complete": false`.
@@ -135,11 +137,11 @@ BIWATCH/
 | `stop` | Recording ended (detail: reason) |
 
 **`_meta.json`** includes:
-- firmware and build date, watch MAC, participant, session number, wrist, storage type
+- firmware and build date, watch MAC, participant, session number, wrist, storage type, file system, SD bus and (from 1.1.3) `sd_card`: the card's name and size, e.g. `"SD64G 60906 MB"`
 - `complete`, `stop_reason`, start/stop clock time
 - IMU: rows, slots, read failures, `late_wakeups`, measured Hz
 - audio: samples, `zero_filled_samples`, clipped chunks, measured rate vs the watch clock, `clock_dev_samples`
-- event count, duration, battery at the end
+- event count, duration, battery at the start (from 1.1.3) and at the end: percent, mV and whether USB power was connected
 
 **Quick health check after a recording:** `imu.read_failures`, `imu.late_wakeups` (with an SD card) and `audio.zero_filled_samples` should all be 0 or close to it. `imu.measured_hz` should be about 100.0.
 
@@ -159,6 +161,14 @@ python tools/labels_whisper.py merged/P004_S01/P004_S01_audio_L.wav --out merged
 ```
 
 Run these in the `imu_dl` conda environment. Step 3 writes a draft; read `labels.csv` and the transcript before using the labels.
+
+**Listening to the audio.** The watch records with headroom, so speech a metre away sounds quiet when a WAV is played as-is. For listening (e.g. checking the spoken labels), make louder copies:
+
+```
+python tools/louder_copy.py BIWATCH/P004          # copies go to BIWATCH/P004_listen/
+```
+
+Each copy is raised so that typical sounds reach −20 dBFS (at most +30 dB), with claps softened instead of clipped. The originals are not changed; analyse those, not the copies.
 
 ## A7. USB console (settings, status, developer tests)
 
@@ -188,7 +198,8 @@ python tools/watch_cli.py COM7 pull OUT_DIR      # download sessions from the de
 | `devexfat` | *Developer:* re-format that dev storage as exFAT, to test the exFAT code path |
 | `rm <path>` | *Developer:* delete a file. **Dev storage only**; it refuses on the SD card. |
 | `wipe_test` | *Developer:* erase the dev storage |
-| `bench` | Toggle: the next START records to nowhere (`/dev/null`) and prints a timing `SUMMARY`. For testing only. |
+| `bench` | Toggle: the next START records to nowhere (`/dev/null`); STOP prints a timing `SUMMARY` and the `meta.json` it would have written. For testing only. |
+| `simbatt <mV>` / `simbatt off` | *Developer:* the watch reads the battery as `<mV>` and not on USB, until `simbatt off` or a reboot. Tests the START refusal (< 3450 mV) and the low-battery stop (< 3400 mV twice), best together with `bench`. |
 | `reboot` | Restart (not while recording) |
 
 While recording, the watch prints a `REC …` line every 10 s, and a `SUMMARY …` line at stop.
@@ -254,10 +265,11 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### main.c
 | Function | What it does |
 |---|---|
-| `app_main()` | Start-up (B3), then the control loop: handles commands, polls BOOT (mark), checks battery/storage every 5 s for auto-stop, calls `ui_update()` every 250 ms, prints `REC` every 10 s |
+| `app_main()` | Start-up (B3), then the control loop: handles commands, polls BOOT (mark), checks battery/storage every 5 s for auto-stop (the battery must read low twice in a row), calls `ui_update()` every 250 ms, prints `REC` every 10 s |
 | `app_event(type, detail)` | Queues an event stamped with `t_us` since start and the current audio sample count. Ignored when not recording (except `stop`). Commas in `detail` are replaced. |
 | `app_command(cmd)` | Puts START / STOP / MARK / NEW_PARTICIPANT on the command queue |
-| `handle_command(cmd)` | Runs a command in the control loop. START checks that the wrist is set; failures show on the home screen. |
+| `handle_command(cmd)` | Runs a command in the control loop. START checks that the wrist is set and that the battery is not below `LOW_BATT_START_MV` (3450 mV, on battery only); a refusal is shown as a pop-up (`app_notice`) and on the home screen. |
+| `app_notice(msg)` | Queues a pop-up for the screen; `ui_update()` shows it on the home screen and wakes a dimmed screen. Used for a refused START and for every stop the user did not ask for. |
 | `alloc_buffers()` | Creates the rings and queues |
 | `stop_reason_str(r)` | `user`, `low_battery`, `storage_full`, `storage_error`, … |
 
@@ -265,7 +277,8 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | Function | What it does |
 |---|---|
 | `board_init()` | Attaches PMU and RTC to the BSP I2C bus, enables the battery ADC, sets the 10 s power-key off time, logs the RTC time |
-| `board_battery(&b)` | Battery %, mV, charging, USB present (AXP2101 registers 0x00/0x01/0xA4/0x34) |
+| `board_battery(&b)` | Battery %, mV, charging, USB present (AXP2101 registers 0x00/0x01/0xA4/0x34). `simbatt` overrides mV and USB. |
+| `board_battery_low(limit, &b)` | True when a battery is present, USB is not connected and the voltage is below `limit` mV |
 | `board_rtc_get / board_rtc_set` | Read/write the PCF85063 (BCD registers from 0x04) |
 | `board_rtc_valid()` | True when the year is ≥ 2025, i.e. the clock has been set |
 | `board_time_str(buf, n, fmt)` | Formatted RTC time, or "unset" |
@@ -274,7 +287,7 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 ### settings.c
 | Function | What it does |
 |---|---|
-| `settings_load()` | Reads `side`, `pid`, `gain10`, `aon` (screen always on) from NVS namespace `logger` (defaults `?`, 1, 30 dB, auto-dim) |
+| `settings_load()` | Reads `side`, `pid`, `gain10`, `aon` (screen always on) from NVS namespace `logger` (defaults `?`, 1, 36 dB, auto-dim) |
 | `settings_save()` | Writes them back. Called on every settings change. |
 
 ### imu.c
@@ -316,8 +329,8 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | `storage_next_session(pid)` | Scans `BIWATCH/P###/` and returns the highest `S##` + 1 |
 | `storage_session_start()` | Holds the mount lock. Checks there is a card and ≥ 100 MB free (skipped for `bench`), creates `P###/P###_S##_X/`, opens the 3 data files, writes headers and a first `meta.json` (`complete: false`), empties the rings, resets counters, starts the writer task, sets `g.start_us` and `g.recording`, logs `start` |
 | `writer_task()` | Loop: drain up to 32 KB of audio, turn IMU rows into CSV text (16 KB buffer), write events. Every 5 s: flush, `fsync`, patch the WAV header. Every 30 s: update free space. Exits once a stop is requested and everything is drained. |
-| `storage_session_stop(why)` | Holds the mount lock (the card check must not unmount while `meta.json` is written). Clears `g.recording`, logs `stop`, waits for the writer, rewrites `meta.json` (`complete: true`), sets the "Saved …" message, prints `SUMMARY` |
-| `write_meta(complete, reason)` | Writes `_meta.json` |
+| `storage_session_stop(why)` | Holds the mount lock (the card check must not unmount while `meta.json` is written). Clears `g.recording`, logs `stop`, waits for the writer, rewrites `meta.json` (`complete: true`), sets the "Saved …" message (with the reason, if the watch stopped by itself, plus an `app_notice` pop-up), prints `SUMMARY` |
+| `write_meta(complete, reason)` | Writes `_meta.json` (in `bench` mode it prints it to the console instead) |
 | `wav_header(f, bytes)` | Writes or updates the 44-byte RIFF header in place |
 | `storage_free_mb / storage_refresh_free / storage_is_sd / storage_root` | Free space (cached) and storage type |
 | `g_bench` | Set by the console `bench` command. The next session writes to `/dev/null` (timing test only). |
@@ -326,7 +339,7 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | Function | What it does |
 |---|---|
 | `ui_init()` | `display_init()` (LVGL port, BSP panel with an even-pixel rounder, FT6146 touch, brightness), then builds the home, recording, settings, confirm and alert panels |
-| `ui_update()` | Called every 250 ms with the LVGL lock: shows the home or recording panel, refreshes all labels, the SD warning line, the START colour and the mic bar, and dims the screen on inactivity (unless ALWAYS ON) |
+| `ui_update()` | Called every 250 ms with the LVGL lock: shows the home or recording panel, shows a queued `app_notice` pop-up, refreshes all labels, the battery / SD warning line, the START colour and the mic bar, and dims the screen on inactivity (unless ALWAYS ON) |
 | `on_start / on_stop / on_new / on_confirm / on_settings / on_set / on_alert_ok` | Button callbacks. They only call `app_command()` or change settings and never block. `on_stop` fires only after a 2 s hold. `on_start` checks the wrist and the SD state first and explains in a dialog why it can't start. |
 | `ui_flash_mark()` | Shows "MARK" for 1 s |
 
@@ -364,7 +377,7 @@ Components from the ESP component registry (`main/idf_component.yml`): the Waves
 | LVGL Montserrat 14/20/28/40/48 | UI fonts |
 | Partitions | `nvs` 24 KB · `phy_init` · `factory` app 4 MB @0x10000 · `storage` FAT 27.9 MB @0x410000 (developer `devstore` only) |
 
-Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor interval, free-space limits, and the 3.4 V low-battery stop.
+Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor interval, free-space limits, and the battery limits (START refused below 3.45 V, stop below 3.4 V, "charge soon" below 3.6 V).
 
 ## B7. Known limits
 
@@ -384,7 +397,7 @@ Important constants are in `app.h`: rates, ranges, ring sizes, the 1 s anchor in
 | Audio rate | `AUDIO_HZ`. The WAV header and the anchors follow automatically. |
 | Default mic gain | `AUDIO_DEFAULT_GAIN` |
 | Dimming | `int want = …` in `ui_update()` |
-| Auto-stop limits | `MIN_FREE_MB_*`, `LOW_BATT_STOP_MV` |
+| Auto-stop limits | `MIN_FREE_MB_*`, `LOW_BATT_STOP_MV`, `LOW_BATT_START_MV`, `BATT_WARN_MV` |
 | A new file / column | `storage_session_start()` (header) and `writer_task()` (rows); also update this guide and `check_session.py` |
 
 After any change, bump `FW_VERSION`. The version goes into every `meta.json`, so you can always tell which firmware recorded a file.

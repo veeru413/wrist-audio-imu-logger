@@ -4,6 +4,7 @@
 //   help | status | start | stop | mark [text]
 //   side L|R | pid N | gain DB | time YYYY-MM-DD HH:MM:SS
 //   ls [path] | get <path> | rm <path> (test storage only) | wipe_test | reboot
+//   bench (record to /dev/null) | simbatt <mV>|off (test the low-battery handling)
 // `get` sends "#BEGIN <size>", base64 lines, then "#END <crc32-hex>".
 #include <stdio.h>
 #include <string.h>
@@ -119,7 +120,7 @@ static void handle(char *line)
     if (!cmd) return;
     if (!strcmp(cmd, "help")) {
         printf("commands: status start stop mark [text] side L|R pid N gain DB time YYYY-MM-DD HH:MM:SS "
-               "ls [path] get <path> reboot | dev: bench devstore devexfat rm <path> wipe_test\n");
+               "ls [path] get <path> reboot | dev: bench simbatt <mV>|off devstore devexfat rm <path> wipe_test\n");
     } else if (!strcmp(cmd, "status")) {
         print_status();
     } else if (!strcmp(cmd, "start")) {
@@ -178,7 +179,13 @@ static void handle(char *line)
         extern bool g_bench;
         if (g.recording) { printf("ERR recording\n"); return; }
         g_bench = !g_bench;
-        printf("OK bench=%d (next START records to /dev/null)\n", g_bench);
+        printf("OK bench=%d (%s)\n", g_bench, g_bench ? "next START records to /dev/null" : "START records to the card again");
+    } else if (!strcmp(cmd, "simbatt") && arg) {
+        int mv = !strcmp(arg, "off") ? 0 : atoi(arg);
+        if (mv < 0 || mv > 4500) { printf("ERR simbatt <mV>|off\n"); return; }
+        board_battery_simulate(mv);
+        if (mv) printf("OK simbatt: battery reads %d mV, not on USB (until reboot or simbatt off)\n", mv);
+        else printf("OK simbatt off: real battery readings\n");
     } else if (!strcmp(cmd, "rm") && arg) {
         if (!path_in_test_storage(arg)) { printf("ERR rm only allowed in internal test storage\n"); return; }
         printf(unlink(arg) == 0 || rmdir(arg) == 0 ? "OK removed\n" : "ERR\n");

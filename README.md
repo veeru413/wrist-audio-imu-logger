@@ -12,12 +12,12 @@ How the firmware works, function by function, and how to use the watch: [`docs/F
 The step-by-step experimenter procedure is shared separately with the data-collection team.
 
 ## Flash a watch: no install needed (Chrome or Edge on a laptop)
-1. Open [`release/AudioIMU_Logger_v1.1.2_merged_0x0.bin`](release/AudioIMU_Logger_v1.1.2_merged_0x0.bin) above and click the **download** button (↓, "Download raw file") at the top right of the file view.
+1. Open [`release/AudioIMU_Logger_v1.1.3_merged_0x0.bin`](release/AudioIMU_Logger_v1.1.3_merged_0x0.bin) above and click the **download** button (↓, "Download raw file") at the top right of the file view.
 2. Open **https://espressif.github.io/esptool-js/** in **Chrome or Edge**. Type it exactly, with `esptool-js` and the final `/`. Firefox can't use USB.
 3. Plug the watch into the laptop with a USB-C data cable. Set **Baudrate** to `921600` and click **Connect**. Pick the port named **USB JTAG/serial debug unit**.
    - If nothing connects: unplug, **hold the BOOT side button while plugging the cable in**, then click Connect again.
 4. Under *Program*, set **Flash Address** to `0x0`. Choose the downloaded `.bin` and click **Program**. Wait about 30 s until it finishes.
-5. Unplug the watch, hold power **10 s** to switch it off, then press power to switch it on. The home screen shows **AudioIMU_Logger 1.1.2**.
+5. Unplug the watch, hold power **10 s** to switch it off, then press power to switch it on. The home screen shows **AudioIMU_Logger 1.1.3**.
 6. Tap **SETTINGS** and choose **LEFT** or **RIGHT** for this watch. Flashing resets the settings, so also check the participant number, gain and screen mode. With an SD card inserted, the top line shows **SD free/total GB free**, e.g. `SD 58.9/59.5 GB free`.
 
 The old firmware on the watch is replaced. Files on the SD card are not touched.
@@ -32,10 +32,18 @@ pio run -t upload --upload-port COM7
 
 **Flashing other watches without PlatformIO:**
 ```
-python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 release/AudioIMU_Logger_v1.1.2_merged_0x0.bin
+python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 release/AudioIMU_Logger_v1.1.3_merged_0x0.bin
 ```
 You can also use https://espressif.github.io/esptool-js/ with the merged bin at address 0x0.
 After flashing, set the wrist in SETTINGS.
+
+## Changes in 1.1.3 (2026-12-13)
+- **START with a flat battery now says so.** Below 3.45 V on battery (not on USB) START is refused with a pop-up *BATTERY TOO LOW … Charge the watch*, and the home screen shows *BATTERY LOW - charge the watch*. Before, START began a session and the low-battery check stopped it within 2 ms, so START looked dead: a tester on 1.1.2 got two empty sessions and a 2.6 s one (`stop_reason` `low_battery`, 3.30 V) before the fourth try worked. Below 3.6 V the home screen shows *Battery low - charge soon*.
+- **A stop the user did not ask for gets a pop-up** (battery low, SD card full, SD card error) and the *Saved …* line names the reason in amber. While recording, the low-battery stop now needs two readings below 3.40 V in a row (5 s apart), so one dip during a card write does not end a session.
+- **Default mic gain 36 dB (was 30 dB).** At 30 dB, speech a metre away peaked around −15 dBFS and sounded quiet. 36 dB doubles the level. The noise floor is set by the microphone, not the ADC, so a lower gain gives no cleaner sound, only more headroom; claps close to the wrist exceed full scale at both settings. A 3 h 7 min recording at 36 dB had 4 clipped 20 ms chunks. The gain is still adjustable (SETTINGS, 0–36 dB) and is saved in `meta.json`.
+- `meta.json` adds `"sd_card"` (card name and size, e.g. `"SD64G 60906 MB"`) and `"battery_start"`; both battery entries add `"usb"`.
+- New laptop tool `tools/louder_copy.py`: louder copies of the audio for listening (see Tools).
+- Console: `simbatt <mV>|off` pretends the battery is at that voltage and not on USB (tests the low-battery handling); in `bench` mode STOP prints the `meta.json` it would have written.
 
 ## Changes in 1.1.2 (2026-12-12)
 - **Native SD mode first, SPI mode as fallback.** Up to 1.1.1 the card was only driven in SPI mode. SPI mode is optional for SD cards and some cards, often large SDXC ones, do not work in it: a 128 GB card showed NO SD CARD on 1.1.0 and 1.1.1 while an 8 GB card worked. The watch now mounts the card in native SD mode, 1 data line (CLK 2, CMD 1, D0 3, D3 17 held high), which every SD card supports and which Waveshare's own board support package uses for this slot. If the card does not answer in SD mode it falls back to SPI mode as before. A card that was used in SPI mode stays in SPI mode until it loses power, so right after an update from 1.1.x the first mount is in SPI mode; after the card is re-inserted or the watch is switched off and on, it runs in SD mode.
@@ -71,9 +79,17 @@ After flashing, set the wrist in SETTINGS.
 | `sync_pair.py <L> <R> --out DIR [--plot]` | Aligns L and R (offset + drift). Writes a merged 100 Hz CSV, aligned 16 kHz and 1 kHz WAVs, and `sync.json`. |
 | `labels_whisper.py <wav> --out labels.csv [--merged imu_LR_100Hz.csv]` | Uses faster-whisper to turn speech into START/STOP segments; adds an `activity` column. |
 | `serial_log.py COMx secs [--reset] [--cmd ...]` | Raw console capture. |
+| `louder_copy.py <folder> [--out DIR]` | Louder copies of every `*_audio.wav` under a session, participant or `BIWATCH` folder, **for listening only** (e.g. to the spoken START/STOP labels). Raises the typical sound level to −20 dBFS (at most +30 dB) and softens peaks instead of clipping them. Copies go to `<folder>_listen`; the originals are not changed. Analyse the originals. Needs only numpy. |
 
 USB console commands: `help status start stop mark side L|R pid N gain DB time YYYY-MM-DD HH:MM:SS ls get reboot`.
-Developer only: `bench` (next START records to /dev/null, a timing test), `devstore` (mount the 27 MB internal flash as storage until reboot), `devexfat` (re-format that storage as exFAT to test the exFAT path), `rm`, and `wipe_test`.
+Developer only: `bench` (next START records to /dev/null, a timing test; STOP prints the meta.json), `simbatt <mV>|off` (pretend the battery is at that voltage, not on USB, until reboot), `devstore` (mount the 27 MB internal flash as storage until reboot), `devexfat` (re-format that storage as exFAT to test the exFAT path), `rm`, and `wipe_test`.
+
+## Verified on 2026-12-13 (v1.1.3, watch 1)
+- Low battery, simulated with `simbatt` in `bench` mode (no card writes): START refused at 3.30 V and at 3.42 V; a recording that dropped to 3.39 V or 3.35 V stopped after the second low reading (`low_battery`, files closed, IMU 1,005/1,005); a single low reading followed by a normal one did not stop it.
+- `bench` STOP printed a `meta.json` that parses as JSON, with `"sd_card": "SD64G 60906 MB"`, `"battery_start"` and `"battery_end"`.
+- Not checked: how the new pop-ups look on screen (the logic was tested over USB).
+- On v1.1.2, a 3 h 7 min recording on watch 1 at 36 dB (from its `meta.json`): IMU 1,124,253/1,124,253 slots, 0 read failures, 0 late; audio 0 zero-filled, 4 clipped chunks, 15,999.97 Hz; stopped by itself with `storage_full` when the 509 MB card filled up.
+- Audio level at 30 dB (another tester's watch, not moving: gyro max 7 °/s; no claps): speech peaks −15 dBFS, typical speech −37 dBFS, background −70 dBFS. `louder_copy.py` raised it by 17 dB (peaks −0.5 dBFS, 0.27 % of samples softened).
 
 ## Verified on 2026-12-12 (v1.1.2, watch 1, same real SD card)
 - Card still in SPI mode from 1.1.1: SD mode got no answer (`0x107`) and the SPI fallback mounted it. 30 s recording: IMU 3,001/3,001, 0 late, 0 fails, audio 30.000 s, 0 zero-filled; `check_session.py` RESULT OK.
@@ -102,6 +118,6 @@ Developer only: `bench` (next START records to /dev/null, a timing test), `devst
 - Whisper extracted "Sync now", "Typing start … Stop" from a real recording.
 - In TEST mode, writes to internal flash stall the CPU, so IMU read times jitter up to about 40 ms. This doesn't happen with an SD card.
 - v1.0.0 on two more watches: one card mounted over SPI (pins confirmed). The other (a 128 GB card) showed no card, also on 1.1.0 and 1.1.1, so not an exFAT problem: the card did not get through start-up in SPI mode (NO SD CARD, not "not readable"). 1.1.2 tries native SD mode first.
-- **Still to verify:** battery life, a full-length (1 h+) recording on SD, an L+R pair, and a 128 GB / exFAT card in SD mode.
+- **Still to verify:** battery life, an L+R pair, and a 128 GB / exFAT card in SD mode (from 1.1.3 `meta.json` names the card). A 3 h recording on SD was verified on 2026-12-13.
 
 The original firmware of watch 1 is backed up locally in `backup_watch1/` (not in git; see `RESTORE.txt` there).

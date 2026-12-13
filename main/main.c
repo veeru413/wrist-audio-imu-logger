@@ -41,6 +41,12 @@ void app_event(ev_type_t type, const char *detail)
 
 void app_command(cmd_t c) { xQueueSend(g.cmd_q, &c, 0); }
 
+void app_notice(const char *msg)
+{
+    strlcpy(g.notice, msg, sizeof(g.notice));
+    g.notice_pending = true;
+}
+
 static bool alloc_buffers(void)
 {
     StaticRingbuffer_t *as = heap_caps_malloc(sizeof(StaticRingbuffer_t), MALLOC_CAP_INTERNAL);
@@ -64,6 +70,19 @@ static void handle_command(cmd_t c)
         if (g_set.side == '?') {
             snprintf(g.last_saved, sizeof(g.last_saved), "Set LEFT/RIGHT in SETTINGS first");
             break;
+        }
+        {
+            batt_t b;   // a flat battery would stop the recording at once: refuse and say why
+            if (board_battery_low(LOW_BATT_START_MV, &b)) {
+                char m[160];
+                snprintf(m, sizeof(m), "BATTERY TOO LOW\n\n%d %%  (%.2f V)\n\nCharge the watch,\nthen press START.",
+                         b.percent, b.mv / 1000.0);
+                app_notice(m);
+                snprintf(g.last_saved, sizeof(g.last_saved), "Not started: battery low - charge the watch");
+                ESP_LOGW(TAG, "start refused: battery %d%% %d mV (needs %d mV or USB power)", b.percent, b.mv,
+                         LOW_BATT_START_MV);
+                break;
+            }
         }
         e = storage_session_start();
         if (e != ESP_OK) {
@@ -124,6 +143,7 @@ void app_main(void)
              storage_is_sd() ? (storage_root() ? "SD" : "SD (counting free space)") : storage_root() ? "INTERNAL DEV" : "NONE");
 
     int64_t last_ui = 0, last_check = 0, last_print = 0;
+    int low_batt_n = 0;   // low readings in a row (one reading can dip while the card is written)
     bool btn_prev = true;
     for (;;) {
         cmd_t c;
@@ -137,6 +157,7 @@ void app_main(void)
         btn_prev = btn;
 
         int64_t now = esp_timer_get_time();
+        if (!g.recording) low_batt_n = 0;
         if (g.recording && now - last_check > 5000000) {
             last_check = now;
             batt_t b;
@@ -144,8 +165,12 @@ void app_main(void)
             storage_free_mb(&fr, NULL);
             if (g.storage_error) storage_session_stop(STOP_STORAGE_ERROR);
             else if (!g_bench && fr < (storage_is_sd() ? MIN_FREE_MB_STOP : 2)) storage_session_stop(STOP_STORAGE_FULL);
-            else if (board_battery(&b) == ESP_OK && b.percent >= 0 && !b.usb && b.mv > 0 && b.mv < LOW_BATT_STOP_MV)
-                storage_session_stop(STOP_LOW_BATTERY);
+            else if (board_battery_low(LOW_BATT_STOP_MV, &b)) {
+                ESP_LOGW(TAG, "battery low: %d%% %d mV (%d/2)", b.percent, b.mv, low_batt_n + 1);
+                if (++low_batt_n >= 2) storage_session_stop(STOP_LOW_BATTERY);
+            } else {
+                low_batt_n = 0;
+            }
         }
         if (now - last_ui > 250000) {
             last_ui = now;

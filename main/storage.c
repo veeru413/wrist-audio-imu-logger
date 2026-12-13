@@ -538,11 +538,23 @@ static const char *ev_name(uint8_t t)
     }
 }
 
+static batt_t st_bat_start;   // battery when the session started (meta.json)
+
+// "SD64G 60906 MB": card product name (from its CID) and size, for meta.json
+static void card_str(char *b, size_t n)
+{
+    if (!s_sd || !s_card) { snprintf(b, n, "-"); return; }
+    char nm[sizeof(s_card->cid.name) + 1];
+    strlcpy(nm, s_card->cid.name, sizeof(nm));
+    for (char *c = nm; *c; c++) if (!((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z'))) *c = '_';
+    snprintf(b, n, "%s %llu MB", nm, (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size >> 20);
+}
+
 static void write_meta(bool complete, const char *stop_reason)
 {
     char path[256], mac[16], stop_rtc[32];
     snprintf(path, sizeof(path), "%s/%s_meta.json", g.session_dir, g.session_name);
-    FILE *f = fopen(path, "w");
+    FILE *f = g_bench ? stdout : fopen(path, "w");   // bench: show it on the USB console instead
     if (!f) return;
     board_mac_str(mac, sizeof(mac));
     board_time_str(stop_rtc, sizeof(stop_rtc), "%Y-%m-%dT%H:%M:%S");
@@ -551,11 +563,13 @@ static void write_meta(bool complete, const char *stop_reason)
     double imu_rate = st_last_imu_t > 0 ? (st_imu_rows_written - 1) * 1e6 / (double)st_last_imu_t : 0;
     batt_t b = {0};
     board_battery(&b);
+    char card[48];
+    card_str(card, sizeof(card));
     fprintf(f,
             "{\n"
             "  \"firmware\": \"%s %s\",\n  \"build\": \"%s %s\",\n  \"device_mac\": \"%s\",\n"
             "  \"session\": \"%s\",\n  \"participant\": \"P%03d\",\n  \"session_no\": %d,\n  \"wrist\": \"%s\",\n"
-            "  \"storage\": \"%s\",\n  \"filesystem\": \"%s\",\n  \"sd_bus\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
+            "  \"storage\": \"%s\",\n  \"filesystem\": \"%s\",\n  \"sd_bus\": \"%s\",\n  \"sd_card\": \"%s\",\n  \"complete\": %s,\n  \"stop_reason\": \"%s\",\n"
             "  \"rtc_valid\": %s,\n  \"start_rtc\": \"%s\",\n  \"stop_rtc\": \"%s\",\n"
             "  \"clock\": \"t_us = microseconds since start on this watch's clock (imu.csv, events.csv)\",\n"
             "  \"imu\": {\"sensor\": \"QMI8658\", \"file\": \"%s_imu.csv\", \"grid_hz\": %d, \"sensor_odr_hz\": %.1f,\n"
@@ -567,10 +581,11 @@ static void write_meta(bool complete, const char *stop_reason)
             "            \"clipped_chunks\": %lu, \"measured_rate_hz\": %.3f,\n"
             "            \"clock_dev_samples\": [%lld, %lld]},\n"
             "  \"events\": %lu,\n  \"events_dropped\": %lu,\n  \"duration_s\": %.3f,\n"
-            "  \"battery_end\": {\"percent\": %d, \"mv\": %d}\n"
+            "  \"battery_start\": {\"percent\": %d, \"mv\": %d, \"usb\": %s},\n"
+            "  \"battery_end\": {\"percent\": %d, \"mv\": %d, \"usb\": %s}\n"
             "}\n",
             FW_NAME, FW_VERSION, __DATE__, __TIME__, mac, g.session_name, g_set.participant, s_session_no,
-            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_dev", s_fs_type, storage_sd_bus(), complete ? "true" : "false",
+            g_set.side == 'L' ? "left" : "right", s_sd ? "sd" : "internal_dev", s_fs_type, storage_sd_bus(), card, complete ? "true" : "false",
             stop_reason, board_rtc_valid() ? "true" : "false", s_start_rtc, complete ? stop_rtc : "",
             g.session_name, IMU_HZ, IMU_ODR_HZ, IMU_ACC_RANGE_G, IMU_GYR_RANGE_DPS,
             (unsigned long)st_imu_rows_written, (unsigned long)(st_imu_rows_written ? st_last_n + 1 : 0),
@@ -578,8 +593,11 @@ static void write_meta(bool complete, const char *stop_reason)
             g.session_name, AUDIO_HZ, g_set.gain_db, (unsigned long long)(st_audio_bytes / 2),
             (unsigned long long)g.audio_dropped, (unsigned long)g.audio_clip_chunks, audio_rate,
             (long long)(st_dev_min == INT64_MAX ? 0 : st_dev_min), (long long)(st_dev_max == INT64_MIN ? 0 : st_dev_max),
-            (unsigned long)st_events, (unsigned long)g.ev_dropped, dur, b.percent, b.mv);
-    fclose(f);
+            (unsigned long)st_events, (unsigned long)g.ev_dropped, dur,
+            st_bat_start.percent, st_bat_start.mv, st_bat_start.usb ? "true" : "false",
+            b.percent, b.mv, b.usb ? "true" : "false");
+    if (f == stdout) fflush(f);
+    else fclose(f);
 }
 
 static bool fw(const void *p, size_t n, FILE *f)
@@ -744,6 +762,8 @@ files_open:
     g.storage_error = false;
     g.last_saved[0] = 0;
     board_time_str(s_start_rtc, sizeof(s_start_rtc), "%Y-%m-%dT%H:%M:%S");
+    st_bat_start = (batt_t){0};
+    board_battery(&st_bat_start);
     if (!g_bench) write_meta(false, "");
 
     s_stop_req = false;
@@ -766,12 +786,25 @@ static void session_stop_locked(stop_reason_t why)
     s_stop_req = true;
     xSemaphoreTake(s_writer_done, pdMS_TO_TICKS(15000));
     s_writer = NULL;
-    if (!g_bench) write_meta(true, stop_reason_str(why));
+    write_meta(true, stop_reason_str(why));   // bench: printed to the console
     if (g.storage_error) storage_sd_lost();   // card pulled or failing: remount when it is back
     else refresh_free();
     double dur = st_last_imu_t / 1e6;
-    snprintf(g.last_saved, sizeof(g.last_saved), "Saved %s  %d:%02d  %s", g.session_name, (int)dur / 60,
-             (int)dur % 60, (g.audio_dropped || g.imu_fail) ? "(with gaps)" : "OK");
+    const char *why_txt = why == STOP_LOW_BATTERY ? "battery low" : why == STOP_STORAGE_FULL ? "SD card full"
+                        : why == STOP_STORAGE_ERROR ? "SD card error" : NULL;
+    if (why_txt)
+        snprintf(g.last_saved, sizeof(g.last_saved), "Saved %s  %d:%02d  STOPPED: %s", g.session_name,
+                 (int)dur / 60, (int)dur % 60, why_txt);
+    else
+        snprintf(g.last_saved, sizeof(g.last_saved), "Saved %s  %d:%02d  %s", g.session_name, (int)dur / 60,
+                 (int)dur % 60, (g.audio_dropped || g.imu_fail) ? "(with gaps)" : "OK");
+    // A stop the user did not ask for gets a pop-up, so it is not mistaken for START "not working".
+    if (why == STOP_LOW_BATTERY)
+        app_notice("RECORDING STOPPED\n\nThe battery is low.\nThe files are saved.\n\nCharge the watch.");
+    else if (why == STOP_STORAGE_FULL)
+        app_notice("RECORDING STOPPED\n\nThe SD card is full.\nThe files are saved.\n\nCopy BIWATCH off.");
+    else if (why == STOP_STORAGE_ERROR)
+        app_notice("RECORDING STOPPED\n\nSD card error\n(card removed?).\n\nCheck the card, then\npress START again.");
     ESP_LOGI(TAG, "STOPPED (%s): %s, imu rows %lu, audio %.1f s, zero-filled %llu, imu fails %lu",
              stop_reason_str(why), g.session_name, (unsigned long)st_imu_rows_written, st_audio_bytes / 2.0 / AUDIO_HZ,
              (unsigned long long)g.audio_dropped, (unsigned long)g.imu_fail);
